@@ -153,11 +153,11 @@ resuelto: contexto (`pageVisibility`, `tabs`) y observadores simulados.
 **Ubicación:** `e2e/smoke.spec.ts`, `playwright.config.ts`, job `e2e` de CI.
 **Estado:** hay suite de extremo a extremo (arranque sin errores de consola, tema
 aplicado antes del primer pintado y chunk de pdf.js servido con 200) y el job de CI
-que la ejecuta con Node 20. **En local no arranca**: Playwright exige Node ≥ 20 y
-esta máquina tiene 19.7.0, así que la suite está escrita pero sin ejecutar todavía.
-**Pendiente:** ejecutarla en CI (o con Node 20) y comprobar que el worker de pdf.js
-también responde 200, que necesita un documento abierto: sin backend de Tauri no
-hay ninguno, así que hoy esa parte sigue siendo manual (`devtools → Network`).
+que la ejecuta con Node 20. En la última ejecución local, Node 23.9.0 cumplía el
+requisito, pero Playwright no pudo arrancar porque faltaba el binario de Chromium.
+Instalarlo con `npx playwright install chromium` y volver a ejecutar la suite. El
+test actual comprueba que el chunk se sirve con 200; verificar el worker real con
+un documento abierto todavía requiere la app Tauri (`devtools → Network`).
 
 
 ## Baja prioridad

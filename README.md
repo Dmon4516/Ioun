@@ -11,6 +11,12 @@ la posición de lectura en el equipo del usuario.
 > evolucionando; consulta [TECH_DEBT.md](TECH_DEBT.md) para conocer el trabajo
 > pendiente.
 
+La estructura de módulos y el orden propuesto para evolucionar hacia el nuevo
+diseño están en [docs/architecture.md](docs/architecture.md). El guion completo
+desde el estado actual hasta la versión estable está en
+[docs/plan-desarrollo.md](docs/plan-desarrollo.md), que prevalece si difiere del
+roadmap resumido de este README.
+
 ## Funcionalidades
 
 - Biblioteca persistente de documentos, carpetas, categorías y papelera en SQLite.
@@ -88,12 +94,9 @@ estén terminadas.
 
 #### Modelo de archivos y formatos
 
-- ⬜ Diseñar una tabla unificada `files` para representar PDF, Markdown, EPUB,
-  Typst y LaTeX sin duplicar la lógica de biblioteca.
-- ⬜ Añadir tablas de metadatos específicas por formato y una migración probada
-  desde el modelo actual de documentos.
-- ⬜ Mantener una vista de compatibilidad temporal para que el visor PDF actual
-  pueda migrar sin una ruptura simultánea.
+- ⬜ Mantener `documents` + `kind` + `view_state` mientras se validan al menos
+  dos formatos completos; posponer una tabla genérica `files` hasta documentar
+  su necesidad y estrategia de migración.
 - ⬜ Definir una interfaz `FormatModule` para abrir, renderizar, extraer texto,
   informar progreso, guardar y cerrar cada formato.
 - ⬜ Crear un registro de módulos extensible y adaptar el visor PDF como primera
@@ -137,7 +140,8 @@ estén terminadas.
 
 #### Visor y búsqueda
 
-- 🔄 Consolidar el soporte de Markdown, Typst y EPUB.
+- 🔄 Completar Markdown y EPUB como formatos de extremo a extremo; la
+  compilación Typst/LaTeX se planifica para v0.5.0 según el plan maestro.
 - ⬜ Integrar EPUB con navegación por capítulos, índice, progreso basado en CFI,
   restauración de posición, portada y control de tamaño de fuente.
 - ⬜ Mejorar la capa de texto, selección y accesibilidad.
@@ -165,6 +169,10 @@ estén terminadas.
   usar la externa o revisar la diferencia.
 - ⬜ Añadir barra de estado con línea, columna, palabras y codificación.
 - ⬜ Permitir enlaces relativos entre documentos.
+- ⬜ Añadir controles para crear, editar, eliminar y validar enlaces desde la
+  capa de edición.
+- ⬜ Visualizar los enlaces en la capa de edición con resaltado, destinos y
+  navegación contextual.
 - ⬜ Añadir undo/redo por documento mediante el historial de CodeMirror. Solo
   aplicará a formatos editables, no persistirá entre sesiones y se invalidará
   al aceptar un cambio externo.
@@ -236,28 +244,21 @@ estén terminadas.
 
 ## Plan de ejecución orientativo
 
-Las estimaciones son de trabajo a tiempo parcial y sirven para ordenar
-dependencias, no son fechas de publicación:
+La secuencia y el alcance vigentes están en el [plan maestro](docs/plan-desarrollo.md).
+Sus estimaciones se expresan en días-persona; no se convierten a semanas o fechas
+hasta definir la capacidad efectiva.
 
-| Versión | Estimación | Objetivo |
-| --- | --- | --- |
-| `v0.1.0` | Completada | Base funcional |
-| `v0.2.0` | 2–3 semanas | Estabilización, `IounError`, migraciones y `FormatModule` |
-| `v0.3.0` | 6–9 semanas | EPUB, editor Markdown y anotaciones unificadas |
-| `v0.4.0` | 3–4 semanas | UX, localización y accesibilidad |
-| `v0.5.0` | 2 semanas | Distribución, privacidad y documentación |
-| `v1.0.0` | 1–2 semanas | Validación, instaladores y primera versión estable |
-| `v1.1.0` | Iterativa | Enlaces, exportaciones y funciones diferenciadoras |
-
-Orden recomendado:
-
-1. Completar errores tipados, política de migraciones y diseño de formatos.
-2. Implementar el modelo unificado y validar la migración de datos existentes.
-3. Completar EPUB mínimo para validar la interfaz `FormatModule`.
-4. Resolver eventos propios del watcher antes del auto-guardado Markdown.
-5. Implementar editor Markdown, conflicto externo y undo/redo.
-6. Añadir anotaciones comunes, EPUB avanzado y exportación.
-7. Completar robustez, accesibilidad, distribución y criterios de `v1.0.0`.
+| Versión | Objetivo |
+| --- | --- |
+| `v0.1.0` | Base funcional actual |
+| `v0.2.0` | Estabilización y cimientos |
+| `v0.3.0` | EPUB, Markdown y biblioteca avanzada |
+| `v0.4.0` | Anotaciones, guardado y exportación |
+| `v0.5.0` | Compilación local Typst y LaTeX |
+| `v0.6.0` | Sesiones y macOS |
+| `v0.7.0` | Datos, copia de seguridad y actualizaciones |
+| `v1.0.0` | Validación, distribución y primera versión estable |
+| `v1.1.0` | Proyectos, temas y vista dividida |
 
 ## Arquitectura
 

@@ -21,7 +21,7 @@
     "validate": "npm run typecheck && npm run check && npm run lint && npm test && npm run build",
     "format": "prettier --write .",
     "export:source": "node scripts/export-app-source.mjs --split",
-    "export:frontend": "node scripts/export-app-source.mjs --scope=frontend --split",
+    "export:frontend": "node scripts/export-app-source.mjs --scope=frontend",
     "export:backend": "node scripts/export-app-source.mjs --scope=backend --split",
     "test:e2e": "playwright test"
   },

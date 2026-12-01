@@ -8,8 +8,8 @@ import { expect, test } from "@playwright/test";
  * sirven con 200: es lo que no se puede verificar con tests unitarios, porque
  * pdf.js no expone un evento fiable cuando el worker real falla.
  *
- * Requiere Node ≥ 20 (lo pide Playwright). En local con Node 19 no arranca; en CI
- * corre con Node 20.
+ * Requiere Node ≥ 20 y el navegador de Playwright instalado
+ * (`npx playwright install chromium`). CI instala Chromium antes de ejecutar.
  */
 test("el shell arranca sin errores de consola", async ({ page }) => {
   const errors: string[] = [];
