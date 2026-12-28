@@ -1,26 +1,55 @@
 <script lang="ts">
+  /**
+   * Píldora flotante de estado para la sincronización de carpetas en segundo plano.
+   *
+   * Se muestra automáticamente sobre la barra de herramientas cuando hay una sincronización
+   * activa o pausada (`syncStatus.active || syncStatus.paused`), informando del nombre de
+   * la carpeta en curso y exponiendo la acción correspondiente (`Cancelar` o `Reanudar`).
+   */
   import { syncStatus, syncingFolderName } from "$lib/stores/sync.svelte";
   import { cancelSync, syncSyncedFolders } from "$lib/tauri/commands";
 
+  // La píldora permanece visible mientras el proceso de sync esté en ejecución o pausado.
   const visible = $derived(syncStatus.active || syncStatus.paused);
+  // Usa puntos suspensivos como respaldo si aún no hay un nombre de carpeta resuelto.
   const label = $derived(
     syncStatus.paused
       ? "Sincronización pausada"
       : `Sincronizando ${syncingFolderName() || "…"}`,
   );
 
+  /**
+   * Solicita al backend Tauri la cancelación de la sincronización en curso.
+   *
+   * @returns Promesa resuelta al completar o fallar el comando IPC.
+   *
+   * Casos contemplados:
+   * - Si la llamada IPC `cancelSync` falla, captura el error y lo registra en consola
+   *   sin propagar una excepción no controlada a la interfaz.
+   */
   async function cancel(): Promise<void> {
     try {
       await cancelSync();
     } catch (error) {
+      // Fallo de comunicación o estado no cancelable en backend: se registra para diagnóstico.
       console.error("[sync] No se pudo cancelar el sync", error);
     }
   }
 
+  /**
+   * Solicita al backend Tauri reanudar la sincronización de las carpetas vinculadas.
+   *
+   * @returns Promesa resuelta al completar o fallar el comando IPC.
+   *
+   * Casos contemplados:
+   * - Si la llamada IPC `syncSyncedFolders` falla, captura el error y lo registra en
+   *   consola para evitar rechazos de promesa sin manejar.
+   */
   async function resume(): Promise<void> {
     try {
       await syncSyncedFolders();
     } catch (error) {
+      // Se conserva el estado actual del store; el backend emitirá eventos si progresa.
       console.error("[sync] No se pudo reanudar el sync", error);
     }
   }

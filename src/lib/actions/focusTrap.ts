@@ -1,5 +1,20 @@
+/**
+ * Acción de Svelte para confinar la navegación por teclado (`Tab` / `Shift+Tab`)
+ * dentro de un diálogo o panel modal, gestionando el foco inicial y la
+ * restauración segura al desmontar.
+ */
 import { tick } from "svelte";
 
+/**
+ * Devuelve los descendientes enfocables y visibles dentro de `node`.
+ *
+ * @param node Contenedor raíz sobre el que se buscan controles enfocables.
+ * @returns Lista ordenada según el DOM de elementos susceptibles de recibir foco.
+ *
+ * Casos contemplados:
+ * - Excluye controles `disabled` y elementos con `tabindex="-1"`.
+ * - Considera `getClientRects().length > 0` y `document.activeElement` porque `offsetParent` es `null` en elementos `position: fixed`.
+ */
 function getFocusable(node: HTMLElement): HTMLElement[] {
   return Array.from(
     node.querySelectorAll<HTMLElement>(
@@ -20,6 +35,9 @@ function getFocusable(node: HTMLElement): HTMLElement[] {
 /**
  * ¿Hay algún diálogo modal abierto distinto de este nodo? Es la condición que
  * evita que un trap que se desmonta le robe el foco al que se acaba de montar.
+ *
+ * @param node Nodo del trap que está verificando si convive con otro modal.
+ * @returns `true` si existe otro elemento conectado con `aria-modal="true"`.
  */
 function hasAnotherModal(node: HTMLElement): boolean {
   return Array.from(document.querySelectorAll('[aria-modal="true"]')).some(
@@ -40,11 +58,25 @@ function hasAnotherModal(node: HTMLElement): boolean {
  * Ver TECH_DEBT.md: el criterio de "gesto reciente" es heurístico y puede
  * fallar en casos límite. Un rediseño posterior puede simplificarlo a "nunca
  * restaurar".
+ *
+ * @param node Contenedor que retiene el foco mientras esté montado.
+ * @returns Objeto de ciclo de vida Svelte con `destroy()` para limpiar el listener y restaurar el foco si procede.
+ *
+ * Casos contemplados:
+ * - Si no hay descendientes enfocables, `Tab` se bloquea y el foco inicial recae en `node` solo si tiene `tabIndex >= 0`.
+ * - Al desmontar, espera a `tick()` antes de comprobar si otro modal tomó el relevo.
+ * - Solo restaura `previouslyFocused` si sigue conectado en `document` y expone `.focus()`.
  */
 export function focusTrap(node: HTMLElement) {
   const previouslyFocused =
     document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
+  /**
+   * Envuelve la navegación con `Tab` y `Shift+Tab` entre el primer y último
+   * elemento enfocable dentro de `node`.
+   *
+   * @param e Evento de teclado disparado dentro del contenedor atrapado.
+   */
   function onKeydown(e: KeyboardEvent) {
     if (e.key !== "Tab") return;
     const focusable = getFocusable(node);
@@ -55,6 +87,7 @@ export function focusTrap(node: HTMLElement) {
     const first = focusable[0]!;
     const last = focusable[focusable.length - 1]!;
     const active = document.activeElement;
+    // Cicla desde el primero hacia el último al retroceder, y viceversa al avanzar.
     if (e.shiftKey && active === first) {
       e.preventDefault();
       last.focus();
@@ -79,6 +112,7 @@ export function focusTrap(node: HTMLElement) {
   node.addEventListener("keydown", onKeydown);
 
   return {
+    /** Retira el listener de teclado y restaura el foco previo si quedó huérfano. */
     destroy() {
       node.removeEventListener("keydown", onKeydown);
       void tick().then(() => {

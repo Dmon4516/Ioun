@@ -1,4 +1,17 @@
 <script lang="ts">
+  /**
+   * Núcleo interactivo del visor de documentos PDF.
+   *
+   * Orquesta el contenedor desplazable (`#viewerArea`), alterna entre rejilla
+   * continua virtualizada (`ContinuousGrid`) y vista por pliegos (`SpreadView`),
+   * y centraliza:
+   * - El registro compartido de visibilidad (`PageVisibilityRegistry`) vía contexto.
+   * - La medición reactiva de la proporción de página y del área útil (`ResizeObserver`).
+   * - El cálculo de dimensiones (`computeDims`) y la ejecución de comandos de zoom
+   *   y centrado mediante `ZoomController`.
+   * - El desplazamiento inicial, programático y la detección de página actual y
+   *   páginas visibles durante el scroll.
+   */
   import { onDestroy, setContext, untrack } from "svelte";
   import { ZoomController } from "$lib/pdf/zoomController.svelte";
   import { PageVisibilityRegistry } from "$lib/pdf/pageVisibility.svelte";
@@ -26,28 +39,48 @@
   import { scrollbar } from "$lib/actions";
   import { clamp } from "$lib/utils/colors";
 
+  /** Elemento raíz desplazable del visor (`#viewerArea`). */
   let areaEl: HTMLDivElement | null = $state(null);
+  /** Bloquea temporalmente la detección de página por scroll durante saltos programáticos. */
   let scrollLocked = false;
+  /** Temporizador de respaldo para liberar `scrollLocked` si no se dispara `scrollend`. */
   let scrollLockTimer = 0;
+  /** Identificador de `requestAnimationFrame` para agrupar eventos de scroll. */
   let scrollRaf = 0;
+  /** ID de la pestaña para la que ya se ejecutó el posicionamiento inicial. */
   let initialScrollDoneFor = "";
+  /** Temporizador que reciente la página tras redimensionar el contenedor. */
   let centerAnchorTimer = 0;
+  /** Último token procesado del comando `viewerCommands.zoomToCenter`. */
   let lastZoomCommand = 0;
+  /** Último token procesado del comando `viewerCommands.fitPreserveCenter`. */
   let lastFitCommand = 0;
+  /** Relación ancho/alto usada para calcular dimensiones de página en el layout. */
   let pageAspectRatio = $state(DEFAULT_ASPECT_RATIO);
+  /** ID del documento cuya proporción inicial ya fue sembrada en `pageAspectRatio`. */
   let aspectDocumentId = "";
 
+  /** Pestaña activa actual. */
   const activeTab = $derived(getActiveTab());
+  /** Documento correspondiente a la pestaña activa, o `null` si no existe. */
   const doc = $derived(activeTab ? documents.items.get(activeTab.docId) ?? null : null);
+  /** Nivel de zoom porcentual vigente (`100` por defecto). */
   const zoom = $derived(activeTab?.zoom ?? 100);
+  /** Número efectivo de páginas por fila según el documento y la configuración. */
   const pagesPerRow = $derived(effectivePagesPerRow(doc));
+  /** Indica si el documento actual se presenta en scroll continuo o por pliegos. */
   const continuousLayout = $derived(effectiveContinuousScroll(doc));
+  /** Indica si la vista actual es continua de una sola columna (activa marcadores laterales). */
   const singleColumnContinuous = $derived(continuousLayout && pagesPerRow === 1);
+  /** Controlador que gestiona zoom con rueda, centrado y preservación del layout. */
   const zoomCtl = new ZoomController({ area: () => areaEl });
 
+  /** Registro compartido de `IntersectionObserver` consumido por cada `PageSlot`. */
   const pageVisibility = new PageVisibilityRegistry();
   setContext<PageVisibilityRegistry>("pageVisibility", pageVisibility);
 
+  // Conecta el registro de visibilidad al contenedor desplazable actual y lo
+  // desconecta al desmontar o al cambiar la referencia de `areaEl`.
   $effect(() => {
     const area = areaEl;
     if (!area) return;
@@ -55,6 +88,9 @@
     return () => pageVisibility.detach();
   });
 
+  // Actualiza `pageAspectRatio` al cambiar de documento o de página (cuando el
+  // ajuste de tamaño uniforme está desactivado). Cancela escrituras obsoletas
+  // mediante la bandera `cancelled` si el usuario navega antes de resolver la carga.
   $effect(() => {
     let cancelled = false;
     const currentDoc = doc;
@@ -102,6 +138,9 @@
   let areaPadding = { top: 0, bottom: 0, left: 0, right: 0 };
 
   // ── Medir el área de contenido ────────────────────────────────────
+  // Observa cambios de tamaño y padding en `#viewerArea` para actualizar el
+  // store `viewer` y, si `settings.recenterOnToggle` está activo, recentrar la
+  // página actual tras 120 ms sin interferir con gestos de zoom o bloqueos de scroll.
   $effect(() => {
     if (!areaEl) return;
     const el = areaEl;
@@ -110,6 +149,17 @@
     let previousHeight = 0;
     let firstMeasure = true;
 
+    /**
+     * Lee el padding computado y calcula las dimensiones útiles del visor.
+     *
+     * Casos contemplados:
+     * - Impone mínimos (`240px` ancho, `200px` alto) para evitar dimensiones
+     *   degeneradas cuando la ventana o el panel lateral colapsan.
+     * - Solo programa el recentrado si hubo un cambio real después de la
+     *   primera medición y `settings.recenterOnToggle` está habilitado.
+     * - Lee el estado de la pestaña y del zoom dentro de `untrack` al dispararse
+     *   el temporizador para no re-ejecutar el efecto del observador.
+     */
     function measure() {
       const styles = getComputedStyle(el);
       const pl = parseFloat(styles.paddingLeft) || 0;
@@ -154,6 +204,8 @@
   });
 
   // ── Empujar dims al store cuando cambia algo relevante ────────────
+  // Solo asigna `viewer.dims` cuando cambia realmente algún valor geométrico
+  // para evitar invalidaciones reactivas innecesarias en los slots.
   $effect(() => {
     const dims = computeDims(
       zoom,
@@ -172,6 +224,7 @@
     }
   });
 
+  // Ejecuta cada comando `zoomToCenter` una sola vez validando su token monotónico.
   $effect(() => {
     const command = viewerCommands.zoomToCenter;
     if (!command || command.token === lastZoomCommand || !activeTab) return;
@@ -179,6 +232,7 @@
     zoomCtl.command(command.zoom);
   });
 
+  // Ejecuta cada comando `fitPreserveCenter` una sola vez validando su token.
   $effect(() => {
     const command = viewerCommands.fitPreserveCenter;
     if (!command || command.token === lastFitCommand) return;
@@ -186,6 +240,7 @@
     zoomCtl.preserveLayout();
   });
 
+  // Cancela cualquier animación de zoom y reinicia el scroll inicial al cambiar de pestaña.
   $effect(() => {
     void activeTab?.id;
     zoomCtl.cancel();
@@ -220,15 +275,37 @@
     doScrollToPage(target.page, target.smooth, target.align);
   });
 
+  /**
+   * Desplaza el contenedor `#viewerArea` hasta la página indicada en modo continuo.
+   *
+   * Acota el número de página al rango válido, calcula la posición destino usando
+   * la caja real del slot (o la geometría teórica de la rejilla si la virtualización
+   * aún no le dio caja) y corrige posibles desfasajes tras el montaje o el fin
+   * del desplazamiento suave.
+   *
+   * @param page Número de página objetivo (base 1).
+   * @param smooth Indica si el desplazamiento debe animarse (`"smooth"`) o ser instantáneo.
+   * @param align Alineación vertical solicitada dentro del área útil (`"top"` por defecto o `"center"`).
+   *
+   * Casos contemplados y límite:
+   * - Si no hay contenedor o documento, retorna sin hacer nada.
+   * - Si el controlador de zoom está ocupado, lo asienta primero (`settle(true)`).
+   * - En vista por pliegos (`!continuousLayout`), libera `scrollLocked` y retorna
+   *   porque `SpreadView` responde directamente a `activeTab.page`.
+   * - Si una página es más alta que el área útil y se pide `align === "top"`,
+   *   ignora el padding superior para aprovechar toda la altura visible.
+   * - Durante el desplazamiento bloquea la detección automática de página por
+   *   scroll (`scrollLocked`) y usa `scrollend` más un temporizador de respaldo
+   *   de 800 ms para garantizar el desbloqueo.
+   */
   function doScrollToPage(page: number, smooth: boolean, align: ScrollAlign = "top") {
     if (!areaEl || !doc) return;
     if (zoomCtl.isBusy) zoomCtl.settle(true);
     const upper = doc.pages > 0 ? doc.pages : Number.POSITIVE_INFINITY;
     const target = clamp(page, 1, upper);
-    // SpreadView renders exactly one horizontal set at a time. It follows
-    // `activeTab.page` directly, so applying the continuous-grid row
-    // calculation here would move the empty scroll container to the first row
-    // and make a page change appear to jump backwards.
+    // SpreadView renderiza exactamente un conjunto horizontal a la vez y sigue
+    // directamente a `activeTab.page`, así que aplicar aquí el cálculo de filas
+    // de la rejilla continua desplazaría el contenedor vacío hacia la primera fila.
     if (!continuousLayout) {
       scrollLocked = false;
       return;
@@ -259,6 +336,10 @@
         (contentWidth - usableRect.width) / 2
       : areaEl.scrollLeft;
 
+    /**
+     * Reajusta de forma instantánea el scroll usando la caja real ya montada del
+     * slot destino, acotando los valores mínimos a `0`.
+     */
     const settleTargetPosition = () => {
       if (!areaEl) return;
       const currentSlot = areaEl.querySelector<HTMLElement>(`[data-page="${target}"]`);
@@ -303,6 +384,10 @@
     scrollLocked = true;
     clearTimeout(scrollLockTimer);
 
+    /**
+     * Programa la corrección final tras dos frames de animación para dar tiempo
+     * a que los slots virtualizados recién montados estabilicen su geometría.
+     */
     const settleAfterMount = () => {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -318,6 +403,11 @@
 
     if (smooth) {
       areaEl.scrollTo({ top: targetTop, left: targetLeft, behavior: "smooth" });
+      /**
+       * Libera el bloqueo de scroll al concluir el desplazamiento suave (o al
+       * vencer el respaldo de 800 ms), recalcula las páginas visibles y corrige
+       * el posicionamiento final.
+       */
       const unlock = () => {
         scrollLocked = false;
         clearTimeout(scrollLockTimer);
@@ -341,6 +431,13 @@
   }
 
   // ── Detección de página actual por scroll ─────────────────────────
+  /**
+   * Manejador del evento `scroll` del área principal con agrupamiento por `requestAnimationFrame`.
+   *
+   * Casos límite:
+   * - Descarta invocaciones adicionales mientras ya hay un frame pendiente (`scrollRaf`).
+   * - Omite el recálculo si un salto programático o un asentamiento de zoom está en curso.
+   */
   function handleScroll() {
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
@@ -350,6 +447,19 @@
     });
   }
 
+  /**
+   * Determina la página más cercana al centro del viewport, actualiza el estado
+   * de los extremos de scroll y sincroniza la ventana de páginas visibles.
+   *
+   * Casos contemplados y límite:
+   * - Actualiza siempre `viewer.scrollAtTop` y `viewer.scrollAtBottom` (con
+   *   tolerancia de `1px`) si `areaEl` existe, incluso antes de las guardias.
+   * - No altera la página activa durante operaciones de zoom, bloqueo de scroll
+   *   o fuera de modo continuo.
+   * - En columna única (`pagesPerRow === 1`) usa un cálculo O(1) por altura de fila.
+   * - En múltiples columnas mide la distancia euclídea al cuadrado desde el centro
+   *   del viewport hasta cada slot montado en las tres filas centrales (`centerRow ± 1`).
+   */
   function updateCurrentPageFromScroll() {
     if (areaEl) {
       // Extremos del scroll: deshabilitan los botones arriba/abajo.
@@ -387,6 +497,7 @@
       if (current !== activeTab.page) {
         updateTabPage(activeTab.id, current, activeTab.zoom);
       }
+      // Reporta todas las filas que intersectan verticalmente con el viewport.
       updateVisiblePagesFromRows(
         Math.max(0, Math.floor((areaEl.scrollTop - paddingTop) / rowHeight)),
         Math.min(
@@ -405,6 +516,7 @@
     let nearestPage = activeTab.page;
     let nearestDistance = Number.POSITIVE_INFINITY;
 
+    // Compara distancias al cuadrado (evita `Math.sqrt`) en las filas vecinas al centro.
     for (let row = rowFrom; row <= rowTo; row++) {
       const base = row * dims.pagesPerRow + 1;
       for (let col = 0; col < dims.pagesPerRow; col++) {
@@ -431,6 +543,17 @@
     updateVisiblePagesFromRows(rowFrom, rowTo);
   }
 
+  /**
+   * Construye el conjunto de números de página comprendidos entre dos filas
+   * inclusivas y lo publica en el store `viewer` para la virtualización.
+   *
+   * @param firstRow Índice de fila inicial (base 0).
+   * @param lastRow Índice de fila final inclusivo (base 0).
+   *
+   * Casos límite:
+   * - Si no hay documento activo, retorna sin modificar el store.
+   * - Detiene la iteración al superar `doc.pages` en la última fila parcial.
+   */
   function updateVisiblePagesFromRows(firstRow: number, lastRow: number): void {
     if (!doc) return;
     const visible = new Set<number>();
@@ -446,10 +569,17 @@
   }
 
   // ── Zoom con Ctrl + rueda ─────────────────────────────────────────
+  /**
+   * Delega eventos de rueda al controlador de zoom y cancela el scroll nativo
+   * cuando el gesto corresponde a un zoom (por ejemplo, `Ctrl`/pellizco + rueda).
+   *
+   * @param e Evento `WheelEvent` disparado sobre `#viewerArea`.
+   */
   function handleWheel(e: WheelEvent) {
     if (zoomCtl.handleWheel(e)) e.preventDefault();
   }
 
+  // Libera el controlador de zoom y cancela temporizadores/frames pendientes al desmontar.
   onDestroy(() => {
     zoomCtl.destroy();
     clearTimeout(scrollLockTimer);

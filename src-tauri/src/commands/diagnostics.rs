@@ -8,6 +8,8 @@ use serde::Serialize;
 #[cfg(debug_assertions)]
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+/// Métricas de consumo de memoria (en megabytes) del proceso de Ioun y su
+/// árbol de procesos hijo.
 #[cfg(debug_assertions)]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,11 +21,24 @@ pub struct ProcessMemory {
     /// (`WebContent`), así que este es el número que hay que mirar para medir
     /// el visor. En Linux, el `WebKitWebProcess`.
     pub tree_rss_mb: f64,
+    /// Memoria virtual del proceso principal de la aplicación en MiB.
     pub virtual_mb: f64,
 }
 
 /// Devuelve el consumo de memoria del proceso actual y de su descendencia.
 /// Solo disponible en builds de desarrollo.
+///
+/// Ejecuta el muestreo con `sysinfo` dentro de `spawn_blocking` para no
+/// bloquear el hilo del runtime asíncrono.
+///
+/// # Retorno
+///
+/// Estructura `ProcessMemory` con `rss_mb`, `tree_rss_mb` y `virtual_mb`.
+///
+/// # Errores
+///
+/// Devuelve error si falla el despacho de `spawn_blocking` o si `measure_memory`
+/// no logra localizar el proceso actual en la tabla del sistema.
 #[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn get_process_rss() -> Result<ProcessMemory, String> {
@@ -32,16 +47,35 @@ pub async fn get_process_rss() -> Result<ProcessMemory, String> {
         .map_err(|error| format!("spawn_blocking: {error}"))?
 }
 
+/// Mide la memoria residente (propia y de todo el árbol hijo) y la memoria
+/// virtual del proceso actual usando `sysinfo`.
+///
+/// # Retorno
+///
+/// `ProcessMemory` expresado en MiB (`1024 * 1024` bytes).
+///
+/// # Errores
+///
+/// Devuelve error si `sysinfo::System` no encuentra la entrada correspondiente
+/// al PID del proceso en curso.
+///
+/// # Casos límite
+///
+/// - Utiliza `saturating_add` al acumular bytes del árbol para evitar
+///   desbordamientos.
+/// - Solo incluye descendientes hasta una profundidad máxima de 16 niveles.
 #[cfg(debug_assertions)]
 fn measure_memory() -> Result<ProcessMemory, String> {
     let pid = Pid::from_u32(std::process::id());
     let mut system = System::new();
+    // Refresca la tabla completa de procesos para poder recorrer hijos del webview.
     system.refresh_processes(ProcessesToUpdate::All, true);
 
     let own = system
         .process(pid)
         .ok_or_else(|| "no se encontró el proceso actual".to_string())?;
 
+    // Acumula el RSS del proceso principal y de todos sus procesos descendientes.
     let mut tree_bytes: u64 = 0;
     for (candidate, process) in system.processes() {
         if *candidate == pid || is_descendant(&system, *candidate, pid) {
@@ -58,8 +92,27 @@ fn measure_memory() -> Result<ProcessMemory, String> {
     })
 }
 
-/// ¿`candidate` desciende de `root`? Se acota la profundidad por si la cadena
-/// de padres viniera mal formada.
+/// Determina si `candidate` es un proceso descendiente de `root`.
+///
+/// Recorre la cadena de padres hacia arriba acotando la profundidad máxima a 16
+/// niveles por si la jerarquía reportada por el sistema estuviera mal formada
+/// o contuviera ciclos.
+///
+/// # Parámetros
+///
+/// - `system`: instantánea de procesos de `sysinfo`.
+/// - `candidate`: PID a comprobar.
+/// - `root`: PID ancestro buscado.
+///
+/// # Retorno
+///
+/// `true` si `root` aparece en la cadena de ancestros de `candidate` dentro de
+/// 16 saltos; `false` en caso contrario.
+///
+/// # Casos límite
+///
+/// - Si `candidate == root`, solo devuelve `true` si existiera un ciclo (el
+///   llamador evalúa explícitamente `*candidate == pid`).
 #[cfg(debug_assertions)]
 fn is_descendant(system: &System, candidate: Pid, root: Pid) -> bool {
     let mut current = system
@@ -71,6 +124,7 @@ fn is_descendant(system: &System, candidate: Pid, root: Pid) -> bool {
             return true;
         }
         depth += 1;
+        // Cota defensiva contra ciclos o árboles de procesos corruptos.
         if depth > 16 {
             return false;
         }

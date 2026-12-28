@@ -1,4 +1,11 @@
 <script lang="ts">
+  /**
+   * @module AdvancedSection
+   * Sección desplegable de ajustes avanzados dentro del modal de configuración.
+   * Agrupa límites de memoria/caché, orden de la biblioteca, políticas de carpetas
+   * y capa de texto, comportamiento al cerrar, exportación/importación JSON de la
+   * biblioteca y restauración de valores predeterminados.
+   */
   import { settings, updateSettings, resetSettingsToDefaults } from "$lib/stores/settings.svelte";
   import type { Settings } from "$lib/types";
   import Icon from "$components/Icon.svelte";
@@ -15,26 +22,72 @@
 
   let open = $state(false);
   let busy = $state(false);
+  /** Subconjunto de claves de `Settings` cuyo valor es estrictamente numérico. */
   type NumericSetting = {
     [K in keyof Settings]: Settings[K] extends number ? K : never;
   }[keyof Settings];
 
+  /**
+   * Normaliza un número a entero y lo acota dentro del rango `[min, max]`.
+   *
+   * @param v Valor numérico bruto (por ejemplo procedente de un `<input type="number">`).
+   * @param min Límite inferior inclusivo.
+   * @param max Límite superior inclusivo.
+   * @param fallback Valor alternativo cuando `v` es `NaN` o infinito.
+   * @returns Entero acotado dentro de `[min, max]`.
+   *
+   * Casos límite:
+   * - Valores no finitos (`NaN`, `Infinity`, `-Infinity`): usan `fallback` antes de acotar.
+   * - Valores decimales: se truncan hacia cero mediante `Math.trunc`.
+   */
   function clampInt(v: number, min: number, max: number, fallback: number): number {
     const n = Number.isFinite(v) ? Math.trunc(v) : fallback;
     return Math.min(max, Math.max(min, n));
   }
 
+  /**
+   * Incrementa o decrementa un ajuste numérico en un paso fijo respetando sus límites.
+   *
+   * @param key Clave numérica del store `settings` que se desea modificar.
+   * @param dir Dirección del cambio (`1` para aumentar, `-1` para disminuir).
+   * @param min Límite inferior permitido y respaldo si el valor actual es falsy.
+   * @param max Límite superior permitido.
+   * @param step Magnitud del incremento o decremento aplicado.
+   *
+   * Casos contemplados:
+   * - Si el ajuste actual no es numérico o vale `0`, parte desde `min`.
+   * - El resultado siempre pasa por `clampInt` antes de persistirse con `updateSettings`.
+   */
   function bump(key: NumericSetting, dir: 1 | -1, min: number, max: number, step: number): void {
     const cur = Number(settings[key]) || min;
     const next = clampInt(cur + dir * step, min, max, min);
     updateSettings(key, next);
   }
 
+  /**
+   * Solicita confirmación y restaura todos los ajustes a sus valores por defecto.
+   *
+   * @returns Promesa que concluye al cancelar el diálogo o al restablecer los ajustes.
+   *
+   * Casos contemplados:
+   * - Cancelación del diálogo de confirmación: no modifica ningún ajuste.
+   */
   async function resetSettings(): Promise<void> {
     if (!(await confirmDialog("¿Restaurar la configuración a los valores originales?"))) return;
     resetSettingsToDefaults();
   }
 
+  /**
+   * Exporta la biblioteca completa a un archivo JSON elegido mediante diálogo nativo.
+   *
+   * @returns Promesa que finaliza tras completar, cancelar o fallar la exportación.
+   *
+   * Casos contemplados:
+   * - Guardia de reentrancia: ignora llamadas mientras `busy` es `true`.
+   * - Cancelación del selector de archivo (`!path`): retorna en silencio sin mostrar toast.
+   * - Error IPC: registra el fallo en consola y notifica con un toast de error.
+   * - Libera `busy` siempre en `finally`.
+   */
   async function exportLibraryToJson(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -50,6 +103,23 @@
     }
   }
 
+  /**
+   * Guía al usuario para importar una biblioteca desde JSON en modo reemplazo o fusión
+   * y sincroniza los stores de biblioteca, documentos y categorías tras el éxito.
+   *
+   * @returns Promesa que finaliza al cancelar en cualquier paso, al concluir la recarga
+   *   o al capturar un error de importación.
+   *
+   * Casos contemplados / límite:
+   * - Guardia de reentrancia: aborta si ya hay una operación de importación/exportación en curso.
+   * - Flujo de confirmaciones: primero pide confirmación general; luego permite elegir
+   *   entre reemplazar (`replace = true`) o fusionar (`replace = false`), exigiendo una
+   *   segunda confirmación explícita antes de ejecutar la fusión.
+   * - Cancelación del selector de archivo (`!summary`): sale sin recargar stores.
+   * - Reconciliación concurrente: ejecuta `reloadLibrary`, `listDocuments` y `listCategories`
+   *   en paralelo con `Promise.all` antes de actualizar `documents` y `categories`.
+   * - Error IPC: registra el error y muestra un toast con el detalle del fallo.
+   */
   async function importLibraryFromJson(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -57,6 +127,7 @@
       if (!(await confirmDialog("¿Importar una biblioteca desde un archivo JSON?"))) {
         return;
       }
+      // Diálogo binario: Aceptar sustituye la biblioteca; Cancelar abre el paso de fusión.
       const replace = await confirmDialog(
         "¿Reemplazar la biblioteca actual por la importada?\n\n" +
           "Aceptar: reemplaza todo.\nCancelar: fusiona con lo existente.",
@@ -72,6 +143,7 @@
       const summary = await importLibraryFromFile(replace ? "replace" : "merge");
       if (!summary) return;
 
+      // Recarga árbol de biblioteca, documentos y categorías en paralelo para mantener consistencia.
       const [, storedDocuments, categories] = await Promise.all([
         reloadLibrary(),
         listDocuments(),

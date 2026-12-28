@@ -1,4 +1,11 @@
 <script lang="ts">
+  /**
+   * Panel modal de papelera de elementos eliminados desde la biblioteca.
+   *
+   * Se sincroniza con el backend cada vez que se abre (`ui.trashOpen`), muestra el tipo y
+   * fecha de borrado de cada entrada, permite restaurar elementos individuales y ofrece
+   * vaciar toda la papelera previa confirmación explícita del usuario.
+   */
   import type { TrashItem } from "$lib/types";
   import { ui } from "$lib/stores/ui.svelte";
   import { settings } from "$lib/stores/settings.svelte";
@@ -7,6 +14,7 @@
   import { scrollbar, focusTrap } from "$lib/actions";
   import Icon from "$components/Icon.svelte";
 
+  /** Etiquetas legibles en español para los tipos conocidos de elementos en la papelera. */
   const KIND_LABELS: Record<string, string> = {
     folder: "Carpeta",
     document: "Documento",
@@ -15,28 +23,67 @@
     comment: "Comentario",
   };
 
+  // Bandera de exclusión mutua para evitar restauraciones o vaciados simultáneos.
   let busy = $state(false);
 
+  // Efecto reactivo: recarga la lista desde el backend al abrir el modal.
   $effect(() => {
     if (ui.trashOpen) void refreshTrash();
   });
 
+  /**
+   * Cierra el modal de papelera actualizando `ui.trashOpen` a `false`.
+   *
+   * @returns Nada (`void`).
+   */
   function close(): void {
     ui.trashOpen = false;
   }
 
+  /**
+   * Cierra el modal cuando el usuario hace clic directamente sobre el fondo oscurecido.
+   *
+   * @param e Evento de ratón disparado sobre el contenedor `.overlay`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Ignora clics propagados desde el interior del cuadro modal (`e.target !== e.currentTarget`).
+   */
   function onOverlayClick(e: MouseEvent): void {
     if (e.target === e.currentTarget) close();
   }
 
+  /**
+   * Permite cerrar el modal pulsando la tecla `Escape`.
+   *
+   * @param e Evento de teclado capturado por el overlay.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Cualquier tecla distinta de `"Escape"` se ignora y sigue su flujo normal.
+   */
   function onOverlayKeydown(e: KeyboardEvent): void {
     if (e.key === "Escape") close();
   }
 
+  /**
+   * Traduce el discriminante interno `item.kind` a una etiqueta legible en español.
+   *
+   * @param item Elemento de la papelera cuyo tipo se desea mostrar.
+   * @returns Etiqueta traducida si existe en `KIND_LABELS`, o el valor crudo de `item.kind`
+   *   como respaldo para tipos desconocidos o futuros.
+   */
   function kindLabel(item: TrashItem): string {
     return KIND_LABELS[item.kind] ?? item.kind;
   }
 
+  /**
+   * Formatea la marca temporal de eliminación en configuración regional `es-ES`.
+   *
+   * @param createdAt Marca temporal en milisegundos desde época Unix.
+   * @returns Fecha/hora corta (día, mes abreviado, hora y minuto), o cadena vacía si
+   *   `createdAt` es `0` o falsy.
+   */
   function formatDate(createdAt: number): string {
     if (!createdAt) return "";
     return new Date(createdAt).toLocaleString("es-ES", {
@@ -47,6 +94,16 @@
     });
   }
 
+  /**
+   * Restaura un elemento concreto de la papelera evitando ejecuciones reentrantes.
+   *
+   * @param item Elemento de la papelera que se desea recuperar.
+   * @returns Promesa resuelta al finalizar el intento de restauración.
+   *
+   * Casos contemplados:
+   * - Si `busy` está activo (otra operación en curso), retorna de inmediato.
+   * - Libera siempre `busy` en el bloque `finally`, incluso si `restoreItem` falla.
+   */
   async function handleRestore(item: TrashItem): Promise<void> {
     if (busy) return;
     busy = true;
@@ -57,11 +114,22 @@
     }
   }
 
+  /**
+   * Vacía completamente la papelera tras obtener confirmación del usuario.
+   *
+   * @returns Promesa resuelta al cancelar la confirmación o al finalizar el vaciado.
+   *
+   * Casos contemplados:
+   * - Guardia de reentrancia: ignora la acción si `busy` ya está en `true`.
+   * - Si el usuario rechaza el diálogo de confirmación, no modifica `busy` ni llama a `emptyAll`.
+   * - Restablece siempre `busy` a `false` en `finally` para no dejar el modal bloqueado.
+   */
   async function handleEmpty(): Promise<void> {
     if (busy) return;
     const confirmed = await confirmDialog(
       "¿Vaciar la papelera? Esta acción no se puede deshacer.",
     );
+    // Cancelado por el usuario: aborta antes de bloquear botones o invocar el backend.
     if (!confirmed) return;
     busy = true;
     try {

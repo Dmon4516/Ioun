@@ -1,4 +1,10 @@
 <script lang="ts">
+  /**
+   * @module CategoriesEditor
+   * Sección de configuración que permite activar o desactivar el sistema de categorías
+   * y gestionar su ciclo de vida completo (crear, renombrar, cambiar color y eliminar)
+   * sincronizando los cambios con el backend y el store `documents`.
+   */
   import { onMount } from "svelte";
   import { documents, setCategories } from "$lib/stores/documents.svelte";
   import { settings, updateSettings } from "$lib/stores/settings.svelte";
@@ -9,10 +15,19 @@
   import Icon from "$components/Icon.svelte";
 
   let busy = $state(false);
+  // Sincroniza las categorías almacenadas al abrir la sección de configuración.
   onMount(() => {
     void refresh();
   });
 
+  /**
+   * Consulta el listado actualizado de categorías en el backend y actualiza el store.
+   *
+   * @returns Promesa que finaliza tras actualizar `documents.categories` o registrar el error.
+   *
+   * Casos contemplados:
+   * - Error IPC: se registra en consola conservando las categorías previas en memoria.
+   */
   async function refresh() {
     try {
       const cats = await listCategories();
@@ -22,7 +37,18 @@
     }
   }
 
+  /**
+   * Crea una nueva categoría con nombre y color por defecto al final del orden actual.
+   *
+   * @returns Promesa que concluye tras persistir la categoría y refrescar la lista.
+   *
+   * Casos límite:
+   * - Calcula `position` tomando el máximo finito existente más 1 (o `0` si la lista
+   *   está vacía o contiene posiciones no finitas).
+   * - Desactiva controles mientras `busy` está activo y siempre lo restaura en `finally`.
+   */
   async function addOne() {
+    // Tolera registros con `position` ausente/no finita usando -1 como base del acumulador.
     const position = documents.categories.reduce(
       (max, category) => Math.max(max, Number.isFinite(category.position) ? category.position : -1),
       -1,
@@ -42,6 +68,17 @@
     }
   }
 
+  /**
+   * Renombra una categoría existente si el nuevo nombre normalizado difiere del actual.
+   *
+   * @param cat Categoría objetivo que se desea actualizar.
+   * @param name Nuevo nombre introducido por el usuario.
+   * @returns Promesa que resuelve inmediatamente si no hay cambio o tras recargar.
+   *
+   * Casos límite:
+   * - Nombre vacío o solo espacios: se reemplaza por `"Sin nombre"`.
+   * - Nombre idéntico tras `trim()`: evita una llamada IPC innecesaria.
+   */
   async function rename(cat: Category, name: string) {
     const next = name.trim() || "Sin nombre";
     if (next === cat.name) return;
@@ -54,6 +91,13 @@
     }
   }
 
+  /**
+   * Actualiza el color hexadecimal de una categoría si ha cambiado.
+   *
+   * @param cat Categoría objetivo.
+   * @param color Nuevo valor de color devuelto por el selector `<input type="color">`.
+   * @returns Promesa que resuelve sin IPC si el color coincide o tras persistir y refrescar.
+   */
   async function recolor(cat: Category, color: string) {
     if (color === cat.color) return;
     busy = true;
@@ -65,6 +109,16 @@
     }
   }
 
+  /**
+   * Elimina una categoría tras verificar que no sea la última y pedir confirmación.
+   *
+   * @param cat Categoría seleccionada para eliminar.
+   * @returns Promesa que finaliza al impedir el borrado, cancelar o refrescar la lista.
+   *
+   * Casos contemplados:
+   * - Última categoría (`length <= 1`): muestra alerta bloqueante y evita dejar la app sin categorías.
+   * - Cancelación del diálogo de confirmación: no realiza cambios.
+   */
   async function remove(cat: Category) {
     if (documents.categories.length <= 1) {
       await alertDialog("Debe quedar al menos una categoría.");

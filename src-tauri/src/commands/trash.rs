@@ -1,21 +1,71 @@
+//! Gestión de la papelera de reciclaje y restauración transaccional de elementos.
+//!
+//! Este módulo almacena instantáneas (*snapshots*) en formato JSON dentro de la
+//! tabla `trash` cuando el usuario elimina carpetas, documentos, categorías,
+//! marcadores o comentarios, y permite listarlos, restaurarlos de forma atómica
+//! o vaciar la papelera de manera irreversible.
+//!
+//! La restauración valida colisiones de identificadores y rutas, comprueba la
+//! existencia de padres y relaciones externas, reindexa posiciones de hermanos y
+//! limpia marcas en `ignored_synced_paths` para que la sincronización no vuelva
+//! a ocultar los elementos recuperados.
+
 use crate::db;
 use crate::ids::new_id;
 use serde::{Deserialize, Serialize};
 
+/// Códigos de error estructurados devueltos con prefijo `CODIGO:mensaje` para
+/// que la interfaz pueda distinguir cada causa y mostrar instrucciones claras.
 pub mod error_codes {
+    /// Otro registro ya ocupa la misma ruta (`path`) con un identificador distinto.
     pub const TRASH_PATH_COLLISION: &str = "TRASH_PATH_COLLISION";
+    /// Ya existe una carpeta con el mismo identificador (`id`) que se intenta restaurar.
     pub const TRASH_ID_COLLISION: &str = "TRASH_ID_COLLISION";
+    /// Falta la carpeta superior (`parent_id`) necesaria para reubicar un subárbol.
     pub const TRASH_MISSING_PARENT: &str = "TRASH_MISSING_PARENT";
+    /// Falta una entidad relacionada (documento, carpeta o categoría) o un identificador requerido.
     pub const TRASH_MISSING_RELATION: &str = "TRASH_MISSING_RELATION";
+    /// El identificador de papelera está vacío o no existe en la tabla `trash`.
     pub const TRASH_NOT_FOUND: &str = "TRASH_NOT_FOUND";
+    /// El campo `kind` del registro no corresponde a ningún tipo restaurable soportado.
     pub const TRASH_UNKNOWN_KIND: &str = "TRASH_UNKNOWN_KIND";
 }
 
+/// Formatea un error de dominio anteponiendo un código estable de `error_codes`.
+///
+/// # Parámetros
+/// - `code`: Constante de código de error (por ejemplo, `error_codes::TRASH_NOT_FOUND`).
+/// - `message`: Descripción legible del fallo para mostrar o registrar en la interfaz.
+///
+/// # Retorno
+/// Cadena con formato `"{code}:{message}"`.
+///
+/// # Casos límite
+/// - No sanea ni escapa dos puntos (`:`) presentes dentro de `message`; la interfaz
+///   debe dividir únicamente por la primera ocurrencia.
 fn coded_error(code: &str, message: String) -> String {
     format!("{code}:{message}")
 }
 
+/// Extrae y valida un identificador de texto obligatorio desde un objeto JSON.
+///
+/// # Parámetros
+/// - `value`: Objeto JSON del snapshot que debe contener el campo solicitado.
+/// - `field`: Nombre de la propiedad JSON esperada (por ejemplo, `"id"` o `"docId"`).
+///
+/// # Retorno
+/// Cadena clonada con el identificador tal como aparece en el snapshot.
+///
+/// # Errores
+/// Devuelve `TRASH_MISSING_RELATION` si el campo no existe, no es cadena o solo
+/// contiene espacios en blanco.
+///
+/// # Casos límite
+/// - Si `field` es `null`, numérico o booleano, `as_str()` devuelve `None` y se
+///   trata como cadena vacía.
+/// - Preserva espacios internos o extremos si tras `trim()` el valor no queda vacío.
 fn required_id(value: &serde_json::Value, field: &str) -> Result<String, String> {
+    // Ausencia o tipo no textual se normalizan a cadena vacía para unificar el error.
     let id = value
         .get(field)
         .and_then(|value| value.as_str())
@@ -29,6 +79,14 @@ fn required_id(value: &serde_json::Value, field: &str) -> Result<String, String>
     Ok(id.to_string())
 }
 
+/// Devuelve la marca temporal actual en milisegundos desde la época Unix.
+///
+/// # Retorno
+/// Entero `i64` con milisegundos transcurridos desde `UNIX_EPOCH`.
+///
+/// # Casos límite
+/// - Si el reloj del sistema está situado antes de `UNIX_EPOCH`, devuelve `0`
+///   como valor seguro de respaldo en lugar de provocar un pánico.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -36,16 +94,44 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Resumen ligero de una entrada almacenada en la papelera para su listado en UI.
+///
+/// Excluye deliberadamente el campo `payload` completo para evitar transferir
+/// snapshots potencialmente grandes al abrir la vista de papelera.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashItem {
+    /// Identificador único de la entrada en `trash`.
     pub id: String,
+    /// Tipo de entidad almacenada (`"folder"`, `"document"`, `"category"`, `"bookmark"` o `"comment"`).
     pub kind: String,
+    /// Etiqueta descriptiva mostrada al usuario en la lista.
     pub label: String,
+    /// Fecha de envío a la papelera en milisegundos Unix.
     pub created_at: i64,
 }
 
-/// Inserta un snapshot en la papelera.
+/// Inserta un snapshot en la papelera dentro de una transacción activa.
+///
+/// # Parámetros
+/// - `executor`: Transacción SQLite en curso donde se realiza el borrado original,
+///   de modo que guardar el snapshot y eliminar el registro sean atómicos.
+/// - `kind`: Tipo de entidad eliminada (`"folder"`, `"document"`, `"category"`,
+///   `"bookmark"` o `"comment"`).
+/// - `label`: Etiqueta legible que identificará el elemento en la papelera.
+/// - `payload`: Instantánea JSON completa necesaria para restaurar el elemento.
+///
+/// # Retorno
+/// Identificador recién generado con prefijo `"trash"`.
+///
+/// # Errores
+/// Devuelve un mensaje de error si falla la serialización de `payload` o la
+/// inserción SQL en la tabla `trash`.
+///
+/// # Casos límite
+/// - No valida el esquema de `kind` ni de `payload`; la validación ocurre al
+///   intentar restaurar.
+/// - Si la transacción del llamador hace rollback, el snapshot tampoco persiste.
 pub async fn push(
     executor: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     kind: &str,
@@ -66,6 +152,17 @@ pub async fn push(
     Ok(id)
 }
 
+/// Lista los elementos presentes en la papelera ordenados del más reciente al más antiguo.
+///
+/// # Retorno
+/// Vector de `TrashItem` sin el cuerpo JSON (`payload`) de cada snapshot.
+///
+/// # Errores
+/// Devuelve un mensaje de error si no se puede obtener el pool de conexiones o
+/// falla la consulta SQL.
+///
+/// # Casos límite
+/// - Si la papelera está vacía, devuelve un vector vacío.
 #[tauri::command]
 pub async fn list_trash() -> Result<Vec<TrashItem>, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -75,16 +172,56 @@ pub async fn list_trash() -> Result<Vec<TrashItem>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Comando Tauri que restaura un elemento de la papelera a partir de su `id`.
+///
+/// # Parámetros
+/// - `id`: Identificador de la entrada en la tabla `trash`.
+///
+/// # Retorno
+/// Vector de advertencias no fatales con formato `"{codigo}:{entidad}:{id}"`
+/// (por ejemplo, categorías o carpetas padre ausentes).
+///
+/// # Errores
+/// Propaga los errores de acceso al pool y cualquier error estructurado o SQL
+/// devuelto por `restore_from_trash_inner`.
+///
+/// # Casos límite
+/// - Un vector de advertencias vacío indica una restauración completa sin
+///   relaciones faltantes.
 #[tauri::command]
 pub async fn restore_from_trash(id: String) -> Result<Vec<String>, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     restore_from_trash_inner(pool, &id).await
 }
 
+/// Núcleo transaccional de la restauración desde papelera, desacoplado del pool
+/// global para facilitar pruebas de integración aisladas.
+///
+/// # Parámetros
+/// - `pool`: Pool de conexiones SQLite sobre el que se abrirá la transacción.
+/// - `id`: Identificador de la entrada en `trash` que se desea recuperar.
+///
+/// # Retorno
+/// Lista de advertencias no bloqueantes acumuladas durante la restauración.
+///
+/// # Errores
+/// - `TRASH_NOT_FOUND` si `id` está vacío o no existe en `trash`.
+/// - `TRASH_UNKNOWN_KIND` si `kind` no coincide con los tipos soportados.
+/// - Errores de deserialización JSON, colisión (`TRASH_PATH_COLLISION`,
+///   `TRASH_ID_COLLISION`), padre ausente (`TRASH_MISSING_PARENT`), relación
+///   inválida (`TRASH_MISSING_RELATION`) o errores SQLite.
+///
+/// # Casos límite
+/// - Toda la restauración y la eliminación del registro en `trash` ocurren en
+///   una única transacción: ante cualquier error se hace rollback automático y
+///   el elemento permanece en la papelera.
+/// - Los tipos soportados son `"folder"`, `"document"`, `"category"`,
+///   `"bookmark"` y `"comment"`.
 pub async fn restore_from_trash_inner(
     pool: &sqlx::SqlitePool,
     id: &str,
 ) -> Result<Vec<String>, String> {
+    // Guardia temprana para evitar abrir una transacción innecesaria.
     if id.trim().is_empty() {
         return Err(coded_error(
             error_codes::TRASH_NOT_FOUND,
@@ -93,6 +230,7 @@ pub async fn restore_from_trash_inner(
     }
     let mut transaction = pool.begin().await.map_err(|e| e.to_string())?;
 
+    // Lee el snapshot dentro de la misma transacción en que se eliminará.
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT kind, payload FROM trash WHERE id = ?")
             .bind(id)
@@ -108,6 +246,7 @@ pub async fn restore_from_trash_inner(
     let payload: serde_json::Value =
         serde_json::from_str(&payload_str).map_err(|e| e.to_string())?;
 
+    // Despacha según el tipo de entidad acumulando advertencias de relaciones perdidas.
     let mut warnings = Vec::new();
     match kind.as_str() {
         "folder" => restore_folder(&mut transaction, &payload, &mut warnings).await?,
@@ -123,6 +262,7 @@ pub async fn restore_from_trash_inner(
         }
     }
 
+    // Solo elimina el snapshot si la restauración concluyó sin errores fatales.
     sqlx::query("DELETE FROM trash WHERE id = ?")
         .bind(id)
         .execute(&mut *transaction)
@@ -133,6 +273,25 @@ pub async fn restore_from_trash_inner(
     Ok(warnings)
 }
 
+/// Reindexa de forma contigua (`0..n`) las carpetas hermanas bajo `parent_id`.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `parent_id`: Identificador de la carpeta padre, o `None` para las carpetas raíz.
+///
+/// # Retorno
+/// `Ok(())` cuando todas las carpetas hermanas quedan renumeradas.
+///
+/// # Errores
+/// Devuelve un mensaje de error si falla la lectura o cualquiera de las
+/// actualizaciones SQL.
+///
+/// # Casos límite
+/// - Con `parent_id = None`, la condición `(? IS NULL AND parent_id IS NULL)`
+///   asegura coincidencia con las carpetas de nivel raíz, evitando la semántica
+///   `NULL = NULL` de SQL.
+/// - Desempata posiciones repetidas por `created_at ASC` y después por `id ASC`
+///   para obtener un orden determinista.
 async fn reindex_folder_siblings(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     parent_id: &Option<String>,
@@ -148,6 +307,7 @@ async fn reindex_folder_siblings(
     .await
     .map_err(|e| e.to_string())?;
 
+    // Reescribe índices secuenciales sin huecos preservando el orden actual.
     for (position, id) in ids.iter().enumerate() {
         sqlx::query("UPDATE folders SET position = ? WHERE id = ?")
             .bind(position as i64)
@@ -163,6 +323,23 @@ async fn reindex_folder_siblings(
 /// los hermanos que ocupan esa posición o una posterior ceden su sitio. Así el
 /// documento recupera su índice original y no comparte `position` con otro (con
 /// posiciones repetidas el orden visible pasaría a depender de `created_at`).
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `folder_id`: Carpeta destino, o `None` si el documento se restaura en la raíz.
+/// - `target`: Índice `position` a partir del cual se incrementa en `1`.
+///
+/// # Retorno
+/// `Ok(())` tras desplazar los registros afectados.
+///
+/// # Errores
+/// Devuelve un mensaje de error si falla la actualización SQL.
+///
+/// # Casos límite
+/// - Cuando `folder_id` es `None`, solo afecta a documentos en biblioteca que no
+///   pertenecen a ninguna carpeta en `folder_docs`.
+/// - Debe ejecutarse antes de reinsertar o reactivar el documento restaurado; si
+///   no, el propio documento también vería incrementada su posición.
 async fn make_room_for_doc(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     folder_id: &Option<String>,
@@ -199,13 +376,23 @@ async fn make_room_for_doc(
     Ok(())
 }
 
-/// La vista por documento (`pagesPerRow`, `continuousScroll`) tal como viene en
-/// el snapshot.
+/// Extrae la vista por documento (`pagesPerRow`, `continuousScroll`) tal como
+/// viene en el snapshot.
 ///
 /// Los snapshots de carpeta guardan `view` como la cadena cruda de `view_json`,
 /// pero los de documento serializan `DocumentRecord`, cuyo campo `view` es un
-/// `serde_json::Value`: ahí llega como **objeto**. Leer solo la cadena hacía que
+/// `serde_json::Value`: ahí llega como objeto. Leer solo la cadena hacía que
 /// ese caso escribiera `{}` y el usuario perdiera su vista al restaurar.
+///
+/// # Parámetros
+/// - `doc`: Objeto JSON del documento dentro del snapshot.
+///
+/// # Retorno
+/// Cadena JSON válida para almacenar en la columna `view_json`.
+///
+/// # Casos límite
+/// - Si `view` falta o es `null`, devuelve `"{}"`.
+/// - Si `view` ya es cadena, se devuelve clonada sin volver a serializar.
 fn view_json_from_snapshot(doc: &serde_json::Value) -> String {
     match doc.get("view") {
         Some(serde_json::Value::String(text)) => text.clone(),
@@ -214,6 +401,19 @@ fn view_json_from_snapshot(doc: &serde_json::Value) -> String {
     }
 }
 
+/// Extrae el estado efímero de vista (`viewState`) de un snapshot de documento.
+///
+/// Acepta tanto una cadena JSON cruda como un objeto/valor JSON no nulo para
+/// mantener compatibilidad entre snapshots de carpeta y snapshots de documento.
+///
+/// # Parámetros
+/// - `doc`: Objeto JSON del documento dentro del snapshot.
+///
+/// # Retorno
+/// Cadena JSON lista para persistir en la columna `view_state`.
+///
+/// # Casos límite
+/// - Si `viewState` falta o es `null`, devuelve `"{}"`.
 fn view_state_json_from_snapshot(doc: &serde_json::Value) -> String {
     match doc.get("viewState") {
         Some(serde_json::Value::String(text)) => text.clone(),
@@ -222,6 +422,21 @@ fn view_state_json_from_snapshot(doc: &serde_json::Value) -> String {
     }
 }
 
+/// Obtiene la lista de identificadores de categorías asociadas a un documento
+/// dentro de un snapshot.
+///
+/// # Parámetros
+/// - `doc`: Objeto JSON del documento dentro del snapshot.
+///
+/// # Retorno
+/// Vector con los identificadores de categoría encontrados.
+///
+/// # Casos límite
+/// - Prioriza el arreglo moderno `categoryIds`; los elementos no textuales se
+///   descartan en silencio.
+/// - Si no existe `categoryIds`, recurre al campo heredado singular `categoryId`.
+/// - Si ninguno está presente o `categoryIds` es un arreglo vacío, devuelve un
+///   vector vacío (no cae al campo singular cuando el arreglo ya existe).
 fn category_ids_from_snapshot(doc: &serde_json::Value) -> Vec<String> {
     if let Some(ids) = doc.get("categoryIds").and_then(|value| value.as_array()) {
         return ids
@@ -236,14 +451,40 @@ fn category_ids_from_snapshot(doc: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Restaura las relaciones documento-categoría verificando que ambas entidades
+/// existan en la base de datos y resincroniza el campo heredado `category_id`.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `doc_id`: Identificador del documento objetivo.
+/// - `category_ids`: Lista de identificadores de categoría a vincular.
+/// - `warnings`: Acumulador de advertencias no fatales para relaciones ausentes.
+///
+/// # Retorno
+/// `Ok(())` al completar el proceso aunque alguna categoría o el documento no existan.
+///
+/// # Errores
+/// Devuelve un mensaje de error si falla cualquiera de las consultas o
+/// escrituras SQL.
+///
+/// # Casos límite
+/// - Si el documento no existe, añade `TRASH_MISSING_RELATION:document:{doc_id}`
+///   y retorna sin modificar `document_categories`.
+/// - Si alguna categoría fue eliminada posteriormente, añade
+///   `TRASH_MISSING_RELATION:category:{category_id}` y continúa con las demás.
+/// - Usa `INSERT OR IGNORE` para tolerar duplicados si una relación ya estaba activa.
+/// - Al final recalcula `documents.category_id` con la primera fila de
+///   `document_categories` ordenada por `rowid`, manteniendo la compatibilidad con
+///   lectores del campo singular (o `NULL` si no queda ninguna categoría).
 async fn restore_document_categories(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     doc_id: &str,
     category_ids: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
+    // Verifica la existencia del documento antes de intentar enlazar categorías.
     let document_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM documents WHERE id = ?")
-        .bind(&doc_id)
+        .bind(doc_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -272,26 +513,45 @@ async fn restore_document_categories(
         sqlx::query(
             "INSERT OR IGNORE INTO document_categories (doc_id, category_id) VALUES (?, ?)",
         )
-        .bind(&doc_id)
+        .bind(doc_id)
         .bind(category_id)
         .execute(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
     }
+    // Mantiene sincronizada la columna heredada `documents.category_id` con la primera relación.
     sqlx::query(
         "UPDATE documents SET category_id = ( \
            SELECT category_id FROM document_categories \
            WHERE doc_id = ? ORDER BY rowid LIMIT 1 \
          ) WHERE id = ?",
     )
-    .bind(&doc_id)
-    .bind(&doc_id)
+    .bind(doc_id)
+    .bind(doc_id)
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
 }
 
+/// Reindexa de forma contigua (`0..n`) los documentos hermanos dentro de una
+/// carpeta o en la raíz de la biblioteca.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `folder_id`: Carpeta cuyas entradas en `folder_docs` se recompactan, o
+///   `None` para los documentos en biblioteca sin carpeta asignada.
+///
+/// # Retorno
+/// `Ok(())` cuando todas las posiciones quedan contiguas.
+///
+/// # Errores
+/// Devuelve un mensaje de error si falla la lectura o actualización SQL.
+///
+/// # Casos límite
+/// - En carpeta, ordena por `position ASC, doc_id ASC` y actualiza `folder_docs`.
+/// - En raíz, solo incluye filas con `in_library = 1` ausentes de `folder_docs`,
+///   ordenando por `position ASC, created_at ASC, id ASC`, y actualiza `documents`.
 async fn reindex_docs_siblings(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     folder_id: &Option<String>,
@@ -340,6 +600,39 @@ async fn reindex_docs_siblings(
     Ok(())
 }
 
+/// Restaura una carpeta completa junto con su subárbol, documentos, enlaces
+/// `folder_docs` y categorías asociadas.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `payload`: Snapshot JSON que contiene `folder` y opcionalmente `folders`,
+///   `documents` y `folderDocs`.
+/// - `warnings`: Acumulador de advertencias no fatales (por ejemplo, categorías
+///   inexistentes).
+///
+/// # Retorno
+/// `Ok(())` si todo el subárbol queda restaurado, reindexado y desmarcado de
+/// `ignored_synced_paths`.
+///
+/// # Errores
+/// - `"payload sin folder"` si falta el objeto raíz `folder`.
+/// - `TRASH_ID_COLLISION` si alguna carpeta del subárbol ya existe con el mismo `id`.
+/// - `TRASH_PATH_COLLISION` si alguna carpeta o documento colisiona por `path`
+///   con otro `id`.
+/// - `TRASH_MISSING_PARENT` si la carpeta superior (`parentId`) de alguna entrada
+///   ya no existe.
+/// - `TRASH_MISSING_RELATION` si algún documento o enlace `folderDocs` carece de
+///   identificador obligatorio.
+/// - Errores SQLite durante la validación, inserción, reindexación o limpieza.
+///
+/// # Casos límite
+/// - Los snapshots heredados sin `folders` (o con arreglo vacío) se tratan como
+///   un subárbol de un solo nodo formado únicamente por `folder`.
+/// - Las carpetas se insertan en el orden del snapshot (padre antes que hijo),
+///   verificando la existencia de cada padre antes de ejecutar `INSERT OR IGNORE`.
+/// - Al final se reindexan los documentos de cada carpeta restaurada, las
+///   carpetas hermanas bajo `parent_id`, y se eliminan de `ignored_synced_paths`
+///   las rutas exactas recuperadas.
 async fn restore_folder(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     payload: &serde_json::Value,
@@ -348,7 +641,7 @@ async fn restore_folder(
     let folder = payload.get("folder").ok_or("payload sin folder")?;
     let parent_id = folder["parentId"].as_str().map(|s| s.to_string());
 
-    // El snapshot incluye **todo el subárbol** en `folders`, ordenado por
+    // El snapshot incluye todo el subárbol en `folders`, ordenado por
     // profundidad. Los snapshots anteriores a ese campo solo traían la carpeta
     // raíz, así que un payload sin `folders` se sigue restaurando como antes.
     let subfolders: Vec<&serde_json::Value> =
@@ -357,10 +650,10 @@ async fn restore_folder(
             _ => vec![folder],
         };
 
-    // Si el sync recreó alguna carpeta con el mismo path pero distinto id, no
-    // duplicamos: devolvemos un error estructurado para que la UI lo explique.
-    // Se revisa el subárbol entero porque un `INSERT OR IGNORE` que choca se
-    // descarta en silencio y dejaría sin carpeta a los documentos de dentro.
+    // Validación previa de colisiones en todo el subárbol: si el sync recreó
+    // alguna carpeta con el mismo path u otro registro ocupa el mismo id,
+    // abortamos con un error estructurado antes de que `INSERT OR IGNORE`
+    // descarte filas en silencio y deje documentos huérfanos.
     for entry in &subfolders {
         let entry_id = entry["id"].as_str().unwrap_or("");
         let existing_by_id: Option<Option<String>> =
@@ -477,6 +770,9 @@ async fn restore_folder(
         .map(|list| list.iter().collect())
         .unwrap_or_default();
 
+    // Inserta documentos del subárbol y recompone sus categorías; `category_id`
+    // se inicializa en `NULL` porque `restore_document_categories` lo deriva de
+    // la tabla puente `document_categories`.
     if let Some(docs) = payload.get("documents").and_then(|v| v.as_array()) {
         for d in docs {
             let doc_id = required_id(d, "id")?;
@@ -511,6 +807,8 @@ async fn restore_folder(
         }
     }
 
+    // Restaura la pertenencia documento-carpeta y compacta las posiciones de
+    // cada carpeta del subárbol restaurado.
     if let Some(fds) = payload.get("folderDocs").and_then(|v| v.as_array()) {
         for fd in fds {
             let folder_id = required_id(fd, "folderId")?;
@@ -535,6 +833,7 @@ async fn restore_folder(
         }
     }
 
+    // Recompacta el nivel donde vivía la carpeta raíz y quita las marcas de ignorado.
     reindex_folder_siblings(tx, &parent_id).await?;
     clear_ignored_entries(tx, &subfolders, &documents).await?;
     Ok(())
@@ -549,9 +848,24 @@ async fn restore_folder(
 /// el subárbol entero (todas sus rutas empiezan por la de la raíz ignorada) y
 /// borra de la biblioteca justo lo que se acaba de restaurar.
 ///
-/// Se borran las entradas **exactas** de lo restaurado, no todo lo que cuelga de
+/// Se borran las entradas exactas de lo restaurado, no todo lo que cuelga de
 /// la carpeta: así un documento que el usuario había quitado a propósito de una
 /// carpeta sincronizada conserva su propia entrada y el sync no lo resucita.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `folders`: Entradas JSON de las carpetas restauradas.
+/// - `documents`: Entradas JSON de los documentos restaurados.
+///
+/// # Retorno
+/// `Ok(())` al eliminar todas las coincidencias exactas de `ignored_synced_paths`.
+///
+/// # Errores
+/// Devuelve un mensaje de error si falla cualquiera de los `DELETE` SQL.
+///
+/// # Casos límite
+/// - Las entradas sin campo `path` textual (por ejemplo, carpetas virtuales) se
+///   omiten sin error.
 async fn clear_ignored_entries(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     folders: &[&serde_json::Value],
@@ -571,6 +885,36 @@ async fn clear_ignored_entries(
     Ok(())
 }
 
+/// Restaura un documento individual, su ubicación en carpeta (si sigue
+/// existiendo), sus categorías y su visibilidad en la biblioteca.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `payload`: Snapshot JSON que contiene `document` y opcionalmente `folderDoc`.
+/// - `warnings`: Acumulador de advertencias no fatales (carpeta o categorías ausentes).
+///
+/// # Retorno
+/// `Ok(())` cuando el documento queda activo en `in_library = 1` y las
+/// posiciones de sus hermanos han sido recompactadas.
+///
+/// # Errores
+/// - `"payload sin document"` si falta la clave `document`.
+/// - `TRASH_MISSING_RELATION` si falta el identificador `id` del documento o
+///   `docId` en `folderDoc`.
+/// - `TRASH_PATH_COLLISION` si ya existe otro documento con la misma ruta (`path`)
+///   y un `id` distinto.
+/// - Errores SQLite en cualquiera de las operaciones.
+///
+/// # Casos límite
+/// - Si la carpeta original indicada por `folderDoc` ya no existe, el documento
+///   se restaura en la raíz y se añade `TRASH_MISSING_RELATION:folder:{folder_id}`.
+/// - Cuando el documento fue quitado de la biblioteca solo marcando
+///   `in_library = 0`, la fila previa sigue existiendo; por ello se fuerza
+///   `UPDATE documents SET in_library = 1` tras el `INSERT OR IGNORE`.
+/// - Elimina la ruta del documento de `ignored_synced_paths` para que la
+///   sincronización no vuelva a descartarlo.
+/// - Abre hueco con `make_room_for_doc` antes de insertar y recompacta después
+///   para respetar el índice original.
 async fn restore_document(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     payload: &serde_json::Value,
@@ -626,6 +970,7 @@ async fn restore_document(
                 make_room_for_doc(tx, &folder_id, folder_position).await?;
                 Some(fid.clone())
             } else {
+                // La carpeta original desapareció: cae de respaldo a la raíz.
                 make_room_for_doc(tx, &None, doc["position"].as_i64().unwrap_or(0)).await?;
                 None
             }
@@ -663,6 +1008,7 @@ async fn restore_document(
     .await
     .map_err(|e| e.to_string())?;
 
+    // Restaura el vínculo en `folder_docs` solo si la carpeta destino sigue existiendo.
     if let Some(fd) = folder_doc {
         let folder_id = fd["folderId"].as_str().unwrap_or("");
         if reindex_folder_id.as_deref() != Some(folder_id) {
@@ -687,6 +1033,7 @@ async fn restore_document(
 
     restore_document_categories(tx, &doc_id, &category_ids_from_snapshot(doc), warnings).await?;
 
+    // Retira la ruta exacta de `ignored_synced_paths` para reactivar el sync.
     if let Some(path) = doc["path"].as_str() {
         sqlx::query("DELETE FROM ignored_synced_paths WHERE path = ?")
             .bind(path)
@@ -703,6 +1050,7 @@ async fn restore_document(
         .execute(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
+    // Si la fila ya existía y vuelve a la raíz, repone también su `position`.
     if reindex_folder_id.is_none() {
         sqlx::query("UPDATE documents SET position = ? WHERE id = ?")
             .bind(doc["position"].as_i64().unwrap_or(0))
@@ -718,6 +1066,26 @@ async fn restore_document(
     Ok(())
 }
 
+/// Restaura una categoría y vuelve a asociarla a los documentos registrados en
+/// el snapshot.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `payload`: Snapshot JSON que contiene `category` y opcionalmente `documentIds`.
+/// - `warnings`: Acumulador de advertencias cuando alguno de los documentos
+///   asociados ya no existe.
+///
+/// # Retorno
+/// `Ok(())` al restaurar la categoría y sus vínculos válidos.
+///
+/// # Errores
+/// - `"payload sin category"` si falta el objeto `category`.
+/// - Errores SQLite al insertar la categoría o restaurar las relaciones.
+///
+/// # Casos límite
+/// - Si falta `color`, usa `"#888888"` como color predeterminado.
+/// - Usa `INSERT OR IGNORE` para no sobrescribir una categoría que ya exista.
+/// - Los elementos no textuales dentro de `documentIds` se ignoran.
 async fn restore_category(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     payload: &serde_json::Value,
@@ -733,6 +1101,7 @@ async fn restore_category(
         .await
         .map_err(|e| e.to_string())?;
 
+    // Reenlaza la categoría con cada documento del snapshot que aún exista.
     if let Some(doc_ids) = payload.get("documentIds").and_then(|v| v.as_array()) {
         for id in doc_ids {
             if let Some(id) = id.as_str() {
@@ -749,6 +1118,28 @@ async fn restore_category(
     Ok(())
 }
 
+/// Restaura un marcador de página y reactiva su documento padre si aún existe.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `payload`: Snapshot JSON que contiene `bookmark`.
+/// - `warnings`: Acumulador de advertencias cuando el documento padre no existe.
+///
+/// # Retorno
+/// `Ok(())` tanto si se restaura el marcador como si se omite por documento ausente.
+///
+/// # Errores
+/// - `"payload sin bookmark"` si falta el objeto `bookmark`.
+/// - `TRASH_MISSING_RELATION` si falta `docId` o está vacío.
+/// - Errores SQLite en la consulta, inserción o reactivación.
+///
+/// # Casos límite
+/// - Si el documento referido ya no existe, añade
+///   `TRASH_MISSING_RELATION:document:{doc_id}` y retorna sin crear un documento
+///   nuevo ni insertar el marcador.
+/// - Si el documento existe pero estaba oculto (`in_library = 0`), se reactiva
+///   para que la anotación recuperada vuelva a ser utilizable sin alterar archivos
+///   ni carpetas.
 async fn restore_bookmark(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     payload: &serde_json::Value,
@@ -781,9 +1172,8 @@ async fn restore_bookmark(
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    // Restoring an annotation is an explicit request to make its document
-    // usable again; this mirrors document restoration without touching files
-    // or folder placement.
+    // Restaurar una anotación implica volver a hacer usable su documento padre;
+    // replica la reactivación de `restore_document` sin tocar archivos ni carpetas.
     sqlx::query("UPDATE documents SET in_library = 1 WHERE id = ?")
         .bind(&doc_id)
         .execute(&mut **tx)
@@ -792,6 +1182,27 @@ async fn restore_bookmark(
     Ok(())
 }
 
+/// Restaura un comentario de documento y reactiva su documento padre si aún existe.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `payload`: Snapshot JSON que contiene `comment`.
+/// - `warnings`: Acumulador de advertencias cuando el documento padre no existe.
+///
+/// # Retorno
+/// `Ok(())` tanto si se inserta el comentario como si se omite por documento ausente.
+///
+/// # Errores
+/// - `"payload sin comment"` si falta el objeto `comment`.
+/// - `TRASH_MISSING_RELATION` si falta `docId` o está vacío.
+/// - Errores SQLite en la consulta, inserción o reactivación.
+///
+/// # Casos límite
+/// - El campo `page` es opcional (`Option<i64>`) porque admite comentarios
+///   generales del documento no ligados a una página concreta.
+/// - Si el documento padre ya no existe, registra
+///   `TRASH_MISSING_RELATION:document:{doc_id}` y no crea el documento.
+/// - Si el documento padre sigue existiendo con `in_library = 0`, se reactiva.
 async fn restore_comment(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     payload: &serde_json::Value,
@@ -824,8 +1235,8 @@ async fn restore_comment(
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    // See `restore_bookmark`: an annotation restored from trash reactivates
-    // its existing parent document, but never creates a missing document.
+    // Igual que en `restore_bookmark`: reactiva el documento padre existente sin
+    // crear nunca un documento faltante.
     sqlx::query("UPDATE documents SET in_library = 1 WHERE id = ?")
         .bind(doc_id)
         .execute(&mut **tx)
@@ -836,8 +1247,19 @@ async fn restore_comment(
 
 /// Vacía la papelera de forma irreversible.
 ///
-/// No pide confirmación en el backend: la UI es la única entrada y ya
-/// confirma antes de llamar. Si se expone a un script, añadir confirmación.
+/// No pide confirmación en el backend: la interfaz es la única entrada y ya
+/// solicita confirmación antes de invocar este comando. Si en el futuro se
+/// expone a un script, debe añadirse confirmación previa.
+///
+/// # Retorno
+/// `Ok(())` tras eliminar todas las filas de la tabla `trash`.
+///
+/// # Errores
+/// Devuelve un mensaje de error si no se puede obtener el pool SQLite o falla
+/// la sentencia `DELETE`.
+///
+/// # Casos límite
+/// - Si la papelera ya está vacía, la operación es idempotente y devuelve `Ok(())`.
 #[tauri::command]
 pub async fn empty_trash() -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;

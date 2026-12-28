@@ -1,4 +1,20 @@
 <script lang="ts">
+  /**
+   * Slot individual de página PDF con doble buffer de canvas y capa de texto opcional.
+   *
+   * Gestiona todo el ciclo de vida de una página dentro del visor:
+   * - Se suscribe al registro compartido de visibilidad (`PageVisibilityRegistry`)
+   *   para renderizar cuando entra al viewport, protegerla en el caché LRU y
+   *   liberar memoria cuando queda muy fuera de pantalla.
+   * - Usa doble buffer (`canvasA` / `canvasB`) para evitar parpadeos al
+   *   re-renderizar por cambios de zoom o dimensiones, liberando el canvas
+   *   anterior tras un pequeño retraso.
+   * - Construye bajo demanda la capa de texto seleccionable de `pdf.js` mediante
+   *   importación dinámica y la oculta mientras cambia la geometría o dura un
+   *   gesto de zoom para que la selección nunca se desalinee.
+   * - Respeta el presupuesto de páginas renderizadas y descarta renders obsoletos
+   *   mediante un contador de secuencia (`renderSeq`).
+   */
   import { onDestroy, untrack } from "svelte";
   import {
     viewer,
@@ -26,16 +42,22 @@
   import type { PageTextLayer } from "$lib/pdf/textLayer.svelte";
   import type { PageVisibilityRegistry } from "$lib/pdf/pageVisibility.svelte";
 
+  /** Props del slot: número de página (base 1), ID del documento y si es la página activa. */
   let {
     page,
     docId,
     current = false,
   }: { page: number; docId: string; current?: boolean } = $props();
 
+  /** Contenedor raíz del slot observado por el registro de visibilidad. */
   let rootEl: HTMLDivElement | null = $state(null);
+  /** Primer canvas del doble buffer. */
   let canvasA: HTMLCanvasElement | null = $state(null);
+  /** Segundo canvas del doble buffer. */
   let canvasB: HTMLCanvasElement | null = $state(null);
+  /** Buffer actualmente visible en pantalla, o `null` si aún no hay render válido. */
   let visibleCanvas = $state<"a" | "b" | null>(null);
+  /** Indica si la página ya tiene un canvas pintado y listo para mostrarse. */
   let hasContent = $state(false);
   // Sembrado con la proporción que midió el cargador al abrir el documento: el
   // hueco de la página ya tiene su forma antes de que llegue el primer render.
@@ -66,14 +88,41 @@
    * durante el zoom ni en el lapso entre que acaba el gesto y termina el render.
    */
   let textLayerInSync = $state(false);
+  /** Dimensiones base (escala 1) del viewport de la página obtenidas de pdf.js. */
   let pageViewportSize = { width: 0, height: 0 };
 
+  /**
+   * Construye o sincroniza la capa de texto seleccionable sobre el canvas recién pintado.
+   *
+   * Carga de forma diferida el módulo `textLayer.svelte` y la hoja de estilos oficial
+   * de `pdf.js` la primera vez que se necesita, ajusta la posición y el tamaño del
+   * contenedor `textLayerEl` a la caja real del canvas y solo marca `textLayerInSync`
+   * cuando la instancia resultante corresponde al render más reciente (`renderSeq`).
+   *
+   * @param pdf Documento PDF ya abierto con `pdf.js`.
+   * @param canvas Canvas visible sobre el que se superpondrán los `span` de texto.
+   * @returns Promesa que se resuelve al terminar el montaje, reutilización o descarte.
+   *
+   * Casos contemplados:
+   * - Si no hay contenedor `host`, el ajuste está desactivado o aún no se conoce
+   *   el tamaño del viewport base, retorna inmediatamente.
+   * - Usa `canvas.clientWidth/clientHeight` porque CSS escala el canvas; si aún no
+   *   hay layout, cae al tamaño del mapa de bits dividido por `renderDpr()`.
+   * - Si falla la importación dinámica inicial, NO marca `textLayerCssLoaded` ni
+   *   envenena `failedTextLayerKey`, permitiendo reintentar en un render posterior.
+   * - Reutiliza la capa existente si la firma `docId|page|widthxheight` coincide.
+   * - Descarta operaciones si cambió `renderSeq` o si se apagó `settings.textLayerEnabled`
+   *   durante las esperas asíncronas.
+   * - Si falla `layer.render`, registra la firma en `failedTextLayerKey` para evitar
+   *   bucles de error repetidos para la misma geometría.
+   */
   async function buildTextLayer(
     pdf: Awaited<ReturnType<typeof loadPdfDocument>>,
     canvas: HTMLCanvasElement,
   ): Promise<void> {
     const seq = renderSeq;
     const host = textLayerEl;
+    // Guardia temprana: requiere contenedor montado, capa habilitada y viewport base medido.
     if (!host || !settings.textLayerEnabled || pageViewportSize.width <= 0) return;
     // El canvas se ajusta por CSS (`max-width/height`), así que la escala real es
     // la de la caja visible; si aún no hay layout, se usa el tamaño del mapa de
@@ -93,8 +142,8 @@
         ]);
       } catch (error) {
         console.error(`[PageSlot ${page}] no se pudo cargar la capa de texto`, error);
-        // Do not permanently poison this slot: a later render can retry the
-        // chunk after a transient dynamic-import/network failure.
+        // No envenena el slot de forma permanente: un render posterior puede
+        // reintentar el chunk tras un fallo transitorio de importación o red.
         textLayerCssLoaded = false;
         failedTextLayerKey = "";
         return;
@@ -109,8 +158,10 @@
       failedTextLayerKey = "";
       return;
     }
+    // El usuario pudo desactivar la capa mientras esperaba la importación.
     if (!settings.textLayerEnabled) return;
 
+    // Alinea el host exactamente sobre la posición visual del canvas dentro del slot.
     const slotRect = rootEl?.getBoundingClientRect();
     const canvasRect = canvas.getBoundingClientRect();
     if (slotRect) {
@@ -127,6 +178,7 @@
       if (seq === renderSeq) textLayerInSync = true;
       return;
     }
+    // Descarta si un render más reciente invalidó esta llamada durante el await.
     if (seq !== renderSeq) return;
 
     textLayer?.destroy();
@@ -135,6 +187,7 @@
     textLayerKey = key;
     try {
       await layer.render(pdf, docId, page, width / pageViewportSize.width, host);
+      // Solo marca sincronía si ninguna otra construcción reemplazó a esta instancia.
       if (textLayer === layer) textLayerInSync = true;
     } catch (error) {
       if (textLayer === layer) {
@@ -146,7 +199,7 @@
     }
   }
 
-  // Secuencia de render para descartar renders obsoletos
+  // Secuencia y estado de coordinación para descartar renders obsoletos y evitar reentrancia.
   let renderSeq = 0;
   let renderInFlight = false;
   let lastRenderedKey = "";
@@ -156,26 +209,65 @@
   let renderRaf = 0;
   let activeRenderTask: { cancel: () => void } | null = null;
 
+  /** Registro compartido de `IntersectionObserver` provisto por `PdfViewerCore`. */
   const visibility = getContext<PageVisibilityRegistry | undefined>("pageVisibility");
 
+  /** Pestaña activa actual para leer el zoom y el estado de restauración. */
   const activeTab = $derived(getActiveTab());
+  /** Nivel de zoom porcentual vigente (`100` por defecto). */
   const zoom = $derived(activeTab?.zoom ?? 100);
+  /** Estado de la pestaña activa; en `"restoring"` se suspenden los renders. */
   const tabStatus = $derived(activeTab?.status ?? null);
+  /** Dimensiones globales de página calculadas por el store del visor. */
   const dims = $derived(viewer.dims);
+  /** Altura efectiva del slot: uniforme si `consistentPageSize` está activo, o proporcional al aspecto real de esta página (mínimo `1px`). */
   const pageHeight = $derived(
     settings.consistentPageSize
       ? dims.pageHeight
       : Math.max(1, Math.round(dims.pageWidth / pageAspectRatio)),
   );
 
+  /** Radio de borde proporcional al ancho de la página, acotado entre `6px` y `20px`. */
   const radius = $derived(
     Math.min(20, Math.max(6, Math.round(dims.pageWidth / 95))),
   );
 
+  /**
+   * Genera la clave de firma que identifica un render exacto para este slot.
+   *
+   * @returns Cadena con formato `docId|page|zoom(2 dec.)|pageWidth`.
+   *
+   * Casos contemplados:
+   * - Se redondea `zoom` a dos decimales para evitar re-renders por ruido mínimo
+   *   de coma flotante.
+   */
   function renderKey(): string {
     return `${docId}|${page}|${zoom.toFixed(2)}|${dims.pageWidth}`;
   }
 
+  /**
+   * Renderiza la página PDF en el canvas inactivo del doble buffer y lo promueve a visible.
+   *
+   * Coordina la apertura del documento, el cálculo de proporción y escala reales,
+   * el registro de presupuesto de renderizado, la actualización de estado global
+   * y la construcción diferida de la capa de texto.
+   *
+   * @returns Promesa que se resuelve al concluir el render, cancelarse o abortarse.
+   *
+   * Casos contemplados y límite:
+   * - Aborta si faltan los canvas, hay un zoom interactivo en curso o la pestaña
+   *   está en estado `"restoring"`.
+   * - Si la geometría no cambió respecto a `lastRenderedKey` y ya hay canvas visible,
+   *   no re-renderiza y solo vuelve a mostrar la capa de texto existente.
+   * - Evita concurrencia mediante `renderInFlight` y respeta el límite de memoria
+   *   comprobando `isRenderBudgetExhausted`.
+   * - Si `seq !== renderSeq` tras un `await` o el render termina con error, no
+   *   promueve el buffer incompleto; el bloque `finally` siempre llama a `endRender`.
+   * - Si `clearContent()` fue invocado durante el render (`clearAfterRender`),
+   *   ejecuta la limpieza al finalizar; si la clave de render cambió entretanto
+   *   y no hay zoom activo, programa un nuevo render en el siguiente frame.
+   * - Libera el canvas anterior tras 180 ms solo si dejó de ser el visible.
+   */
   async function doRender(): Promise<void> {
     if (!canvasA || !canvasB || viewer.zooming || tabStatus === "restoring") return;
     const key = renderKey();
@@ -188,11 +280,13 @@
     if (renderInFlight) return;
     if (isRenderBudgetExhausted(docId, settings.maxPagesLoaded, page)) return;
 
+    // Cancela una posible liberación retrasada del canvas previo antes de reusar el buffer.
     clearTimeout(cleanupTimer);
     const seq = ++renderSeq;
     renderInFlight = true;
     beginRender(docId, page, settings.maxPagesLoaded);
     const previousVisible = visibleCanvas;
+    // Selecciona el buffer opuesto al visible para hacer el intercambio sin parpadeo.
     const targetName = visibleCanvas === "a" ? "b" : "a";
     const targetCanvas = targetName === "a" ? canvasA : canvasB;
 
@@ -200,6 +294,7 @@
       const doc = documents.items.get(docId);
       if (!doc) return;
       const pdf = await loadPdfDocument(docId, doc.path);
+      // Descarta si el slot fue desmontado o reiniciado mientras abría el PDF.
       if (seq !== renderSeq) return;
 
       // El mismo proxy que va a usar `renderPageToCanvas`: pedirlo aparte
@@ -220,6 +315,7 @@
       }
       if (seq !== renderSeq) return;
 
+      // Promueve el nuevo buffer, actualiza métricas y dispara la capa de texto.
       visibleCanvas = targetName;
       hasContent = true;
       lastRenderedKey = key;
@@ -235,6 +331,7 @@
     } catch (err) {
       console.error(`[PageSlot ${page}] render error`, err);
     } finally {
+      // Garantiza liberar el cupo de render aunque se haya abortado o lanzado error.
       endRender(docId, page, settings.maxPagesLoaded);
       if (seq === renderSeq) {
         renderInFlight = false;
@@ -242,12 +339,26 @@
           clearAfterRender = false;
           clearContent();
         } else if (!viewer.zooming && key !== renderKey()) {
+          // La geometría volvió a cambiar durante el render: encadena otro frame.
           requestAnimationFrame(() => void doRender());
         }
       }
     }
   }
 
+  /**
+   * Libera los recursos de renderizado, capa de texto y caché LRU asociados a este slot.
+   *
+   * Si hay un render en curso, lo cancela y difiere la limpieza mediante
+   * `clearAfterRender` hasta que el bloque `finally` de `doRender` libere el estado.
+   *
+   * Casos límite:
+   * - Si alguno de los dos canvas no está montado, no realiza acciones.
+   * - Destruye la capa de texto antes de soltar los canvas para cancelar cualquier
+   *   extracción de texto pendiente.
+   * - Consulta `getLoadedDocument` en lugar de `loadPdfDocument` para no reabrir
+   *   un PDF que pueda haber sido hibernado.
+   */
   function clearContent(): void {
     if (!canvasA || !canvasB) return;
     if (renderInFlight) {
@@ -280,6 +391,9 @@
   }
 
   // ── Visibilidad compartida: renderiza cuando entra, libera cuando sale ─
+  // Observa el nodo raíz en el registro compartido. Cuando no intersecta, evita
+  // liberar durante gestos de zoom; fuera de zoom, libera de inmediato si quedó
+  // por encima del viewport o con un colchón de 2000 px si quedó por debajo.
   $effect(() => {
     if (!rootEl || !visibility) return;
     const rootElRef = rootEl;
@@ -345,6 +459,9 @@
   });
 
   // ── Re-render al cambiar zoom o dimensiones, si está visible ────────
+  // Oculta la capa de texto al primer cambio de geometría y programa el
+  // re-render con un retardo escalonado según la distancia al centro del
+  // viewport (`100 ms` hasta `400 ms`) para priorizar las páginas centrales.
   $effect(() => {
     void zoom;
     void dims.pageWidth;
@@ -361,6 +478,7 @@
 
     const rect = rootEl.getBoundingClientRect();
     const scrollRect = scrollRoot.getBoundingClientRect();
+    // Incluye un margen vertical de 700 px para pre-renderizar páginas adyacentes.
     const nearVisible =
       rect.bottom > scrollRect.top - 700 &&
       rect.top < scrollRect.bottom + 700;
@@ -380,6 +498,8 @@
     };
   });
 
+  // Limpieza integral al desmontar el slot: invalida renders en vuelo, cancela
+  // tareas y temporizadores, destruye la capa de texto y libera ambos canvas.
   onDestroy(() => {
     renderSeq++;
     // Sin esto, `viewer.loadedPages` crecía sin límite al recorrer un documento

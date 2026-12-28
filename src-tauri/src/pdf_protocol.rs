@@ -1,3 +1,11 @@
+//! Servidor del esquema URI personalizado `ioun-pdf://` para pdf.js.
+//!
+//! Expone exclusivamente archivos PDF registrados y activos en la biblioteca
+//! (`in_library = 1`), añade cabeceras CORS para permitir peticiones XHR desde
+//! el origen del webview, atiende solicitudes `OPTIONS`, `HEAD` y `GET` con
+//! soporte de rangos HTTP (`Range` / `206 Partial Content`) y limita el cuerpo
+//! máximo de cada respuesta para proteger la memoria de la aplicación.
+
 use percent_encoding::percent_decode_str;
 use tauri::http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode,
@@ -18,13 +26,37 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 /// con él la respuesta— y un archivo de varios gigabytes tumbaba la aplicación.
 const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Interpreta una cabecera HTTP `Range` de tipo `bytes=` y devuelve el rango
+/// inclusivo `(inicio, fin)` ajustado al tamaño real del archivo.
+///
+/// Soporta rangos explícitos (`bytes=a-b`), abiertos desde un inicio
+/// (`bytes=a-`) y de sufijo (`bytes=-n`).
+///
+/// # Parámetros
+///
+/// - `header`: valor textual de la cabecera `Range`.
+/// - `file_size`: longitud total del archivo en bytes.
+///
+/// # Retorno
+///
+/// `Some((start, end))` con ambos extremos inclusivos y `start <= end`, o
+/// `None` si la sintaxis es inválida o el rango no es satisfacible.
+///
+/// # Casos límite
+///
+/// - Los rangos múltiples separados por coma se rechazan (`None`).
+/// - Un rango de sufijo con longitud `0` o sobre un archivo vacío devuelve `None`.
+/// - Si `start >= file_size` devuelve `None`.
+/// - Si `end` supera `file_size - 1`, se recorta al último byte disponible.
 fn parse_range(header: &str, file_size: u64) -> Option<(u64, u64)> {
     let range = header.strip_prefix("bytes=")?;
+    // No se admiten rangos multiparte.
     if range.contains(',') {
         return None;
     }
     let (start_str, end_str) = range.split_once('-')?;
     let (start, end) = if start_str.is_empty() {
+        // Rango de sufijo: últimos `suffix_length` bytes del archivo.
         let suffix_length: u64 = end_str.trim().parse().ok()?;
         if suffix_length == 0 || file_size == 0 {
             return None;
@@ -35,6 +67,7 @@ fn parse_range(header: &str, file_size: u64) -> Option<(u64, u64)> {
         if start >= file_size {
             return None;
         }
+        // Si no se indica extremo final, se extiende hasta el final del archivo.
         let end = if end_str.is_empty() {
             file_size - 1
         } else {
@@ -45,6 +78,22 @@ fn parse_range(header: &str, file_size: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
+/// Acota un rango inclusivo `(start, end)` para que no supere
+/// `MAX_RESPONSE_BODY_BYTES`.
+///
+/// # Parámetros
+///
+/// - `(start, end)`: par de índices inclusivos de byte.
+///
+/// # Retorno
+///
+/// El mismo inicio con `end` recortado como máximo a
+/// `start + MAX_RESPONSE_BODY_BYTES - 1` usando aritmética saturada.
+///
+/// # Casos límite
+///
+/// - Usa `saturating_add` para evitar desbordamiento cuando `start` está cerca
+///   de `u64::MAX`.
 fn cap_range((start, end): (u64, u64)) -> (u64, u64) {
     (
         start,
@@ -52,9 +101,15 @@ fn cap_range((start, end): (u64, u64)) -> (u64, u64) {
     )
 }
 
+/// Añade las cabeceras CORS necesarias a una respuesta del protocolo `ioun-pdf`.
+///
 /// El webview pide `ioun-pdf://` desde otro origen (el de la página), así que
 /// la respuesta necesita CORS: sin `Access-Control-Allow-Origin` el XHR falla
 /// con status 0 y pdf.js no puede abrir el documento.
+///
+/// # Parámetros
+///
+/// - `headers`: mapa de cabeceras HTTP que se modificará en sitio.
 fn add_cors_headers(headers: &mut HeaderMap) {
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(
@@ -71,6 +126,17 @@ fn add_cors_headers(headers: &mut HeaderMap) {
     );
 }
 
+/// Construye una respuesta HTTP de texto plano con las cabeceras CORS del
+/// protocolo.
+///
+/// # Parámetros
+///
+/// - `status`: código de estado HTTP.
+/// - `body`: bytes del cuerpo de la respuesta.
+///
+/// # Retorno
+///
+/// `Response` lista para devolver al webview con `Content-Type: text/plain; charset=utf-8`.
 fn response(status: StatusCode, body: Vec<u8>) -> Response<Vec<u8>> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -82,10 +148,44 @@ fn response(status: StatusCode, body: Vec<u8>) -> Response<Vec<u8>> {
     response
 }
 
+/// Construye una respuesta de error con mensaje UTF-8 y cabeceras CORS.
+///
+/// # Parámetros
+///
+/// - `status`: código HTTP de error.
+/// - `message`: descripción legible del problema.
+///
+/// # Retorno
+///
+/// `Response` con el estado indicado y el mensaje como cuerpo.
 fn error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     response(status, message.as_bytes().to_vec())
 }
 
+/// Convierte la ruta porcentualmente codificada de la URI `ioun-pdf://` en una
+/// ruta local del sistema operativo.
+///
+/// En Windows retira la barra inicial delante de la letra de unidad (por
+/// ejemplo `/C:/...` a `C:/...`). En plataformas POSIX normaliza barras
+/// iniciales repetidas a una sola `/` absoluta.
+///
+/// # Parámetros
+///
+/// - `uri_path`: componente de ruta extraído de la URI de la petición.
+///
+/// # Retorno
+///
+/// `PathBuf` con la ruta decodificada en UTF-8.
+///
+/// # Errores
+///
+/// Devuelve `StatusCode::BAD_REQUEST` si la ruta contiene secuencias
+/// porcentualmente codificadas que no forman UTF-8 válido.
+///
+/// # Casos límite
+///
+/// - No canonicaliza enlaces simbólicos ni resuelve `..`; la validación real
+///   de acceso ocurre mediante coincidencia exacta en SQLite.
 fn file_path_from_uri_path(uri_path: &str) -> Result<std::path::PathBuf, StatusCode> {
     let decoded = percent_decode_str(uri_path)
         .decode_utf8()
@@ -98,6 +198,8 @@ fn file_path_from_uri_path(uri_path: &str) -> Result<std::path::PathBuf, StatusC
         .filter(|path| path.as_bytes().get(1) == Some(&b':'))
         .unwrap_or(decoded);
 
+    // En POSIX colapsa prefijos `//...` para evitar que la ruta pierda o duplique
+    // la raíz `/` al reconstruir el `PathBuf`.
     #[cfg(not(windows))]
     let decoded = if decoded.starts_with("//") {
         decoded.trim_start_matches('/')
@@ -113,6 +215,26 @@ fn file_path_from_uri_path(uri_path: &str) -> Result<std::path::PathBuf, StatusC
     Ok(path)
 }
 
+/// Punto de entrada principal del manejador del protocolo `ioun-pdf://`.
+///
+/// Resuelve las peticiones preflight `OPTIONS` y rechaza métodos distintos de
+/// `GET`/`HEAD` sin consultar la base de datos. Para el resto, obtiene el pool
+/// global de SQLite y delega en `handle_with_pool`.
+///
+/// # Parámetros
+///
+/// - `request`: petición HTTP recibida desde el webview.
+///
+/// # Retorno
+///
+/// Respuesta HTTP con cabeceras CORS y, si corresponde, contenido del PDF o
+/// error apropiado.
+///
+/// # Casos límite
+///
+/// - `OPTIONS` devuelve `204 No Content` sin `Content-Type`.
+/// - Métodos no soportados devuelven `405 Method Not Allowed`.
+/// - Si la base de datos no está disponible devuelve `500 Internal Server Error`.
 pub async fn handle(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let method = request.method().clone();
     if method == Method::OPTIONS {
@@ -133,9 +255,39 @@ pub async fn handle(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     handle_with_pool(pool, request).await
 }
 
-/// Sirve la petición contra un pool ya resuelto. Separado de `handle` para poder
-/// probar la comprobación de acceso (la que impide servir cualquier ruta del
-/// disco) y el troceado de rangos sin inicializar la base de la aplicación.
+/// Sirve la petición `ioun-pdf://` validando el acceso contra un pool SQLite
+/// ya resuelto.
+///
+/// Separado de `handle` para poder probar la comprobación de acceso (la que
+/// impide servir cualquier ruta del disco) y el troceado de rangos sin
+/// inicializar la base de la aplicación.
+///
+/// # Parámetros
+///
+/// - `pool`: pool SQLite donde se valida que la ruta pertenezca a un documento
+///   con `in_library = 1`.
+/// - `request`: petición HTTP `GET` o `HEAD` recibida desde el webview.
+///
+/// # Retorno
+///
+/// Respuesta HTTP `200 OK` o `206 Partial Content` con el cuerpo solicitado
+/// (vacío en `HEAD`), o un código de error (`400`, `403`, `404`, `413`, `416`,
+/// `500`).
+///
+/// # Casos límite
+///
+/// - En Windows normaliza separadores `\` a `/` en la consulta SQL para
+///   coincidir de forma consistente con las rutas almacenadas.
+/// - No canonicaliza la ruta en disco para no romper symlinks de sistema como
+///   `/var` hacia `/private/var` en macOS.
+/// - Un rango inválido devuelve `416 Range Not Satisfiable` con
+///   `Content-Range: bytes */file_size`.
+/// - Un rango válido pero desmedido se recorta con `cap_range` y el cliente
+///   conoce el límite real mediante `Content-Range`.
+/// - Un `GET` sin cabecera `Range` de un archivo mayor a
+///   `MAX_RESPONSE_BODY_BYTES` devuelve `413 Payload Too Large` con
+///   `Accept-Ranges: bytes`; `HEAD` no se limita porque no reserva cuerpo.
+/// - Archivos de tamaño cero o peticiones `HEAD` no leen bytes del disco.
 pub async fn handle_with_pool(
     pool: &sqlx::SqlitePool,
     request: Request<Vec<u8>>,
@@ -150,6 +302,7 @@ pub async fn handle_with_pool(
         Ok(path) => path,
         Err(status) => return error_response(status, "Invalid file path"),
     };
+    // Autoriza solo documentos activos en la biblioteca. En Windows unifica `\` y `/`.
     #[cfg(windows)]
     let allowed: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT 1 FROM documents WHERE in_library = 1 \
@@ -173,6 +326,7 @@ pub async fn handle_with_pool(
         }
     }
 
+    // Verifica existencia y que la ruta apunte a un archivo regular antes de leer rangos.
     let metadata = match tokio::fs::metadata(&path).await {
         Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => return error_response(StatusCode::NOT_FOUND, "Not a file"),
@@ -230,6 +384,7 @@ pub async fn handle_with_pool(
     let body = if method == Method::HEAD || content_length == 0 {
         Vec::new()
     } else if range.is_some() {
+        // Lectura parcial con `seek` y `read_exact` para evitar cargar el archivo completo.
         let length = match usize::try_from(content_length) {
             Ok(length) => length,
             Err(_) => {
@@ -269,6 +424,7 @@ pub async fn handle_with_pool(
         }
     };
 
+    // Construye la respuesta final con cabeceras CORS, longitud y rango si aplica.
     let mut result = Response::new(body);
     *result.status_mut() = status;
     let headers = result.headers_mut();

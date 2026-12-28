@@ -1,7 +1,12 @@
 # Arquitectura de Ioun
 
-Esta guía convierte el diseño de producto actualizado (130 estados, 16 flujos y
-paridad entre temas) en límites técnicos que se puedan implementar por partes.
+**Baseline V5/1.0:** el workspace de producto y los contratos visuales vigentes
+son los de [`Ioun_Design_System_and_Rules.md`](./Ioun_Design_System_and_Rules.md).
+Los requisitos ejecutables están en [`requisitos-v1.md`](./requisitos-v1.md).
+
+Esta guía convierte el diseño de producto V5 (**60 secciones: 30 claras + 30
+oscuras**, **147 pantallas canónicas / 294 frames**) en límites técnicos que se
+puedan implementar por partes.
 Es una arquitectura objetivo: no implica que esas pantallas o formatos ya estén
 implementados.
 
@@ -23,20 +28,32 @@ comportamiento no es un objetivo por sí mismo.
 
 ## Límites del producto
 
+- **Espacios:** workspace unificado con **múltiples espacios configurables**
+  (`spaces`) que comparten el inventario único `documents` sin duplicar archivos
+  en disco. Cada espacio define opcionalmente su propia organización, módulos
+  activos, *Ambiente* y preferencias de formato; los ajustes pueden configurarse
+  de forma general o por espacio con precedencia determinista
+  `Documento > Formato (override de espacio) > Espacio > Formato (general) > Global`.
+- **Configuración inicial simulada (`V5-31`):** vista previa interactiva pura,
+  desacoplada de `ioun.db`, que permite simular en vivo vistas, formas/apariencias,
+  múltiples espacios, modo `Enfoque` y módulos opt-in no bloqueantes antes de
+  persistir la elección del usuario.
 - **Biblioteca:** identidad e inclusión de documentos, carpetas sincronizadas,
   categorías, papelera e importación.
 - **Proyectos:** agrupación de trabajo y sus vínculos con documentos. Un proyecto
-  no es una carpeta del sistema ni reemplaza las carpetas, categorías o
+  no es una carpeta del sistema ni reemplaza los espacios, carpetas, categorías o
   referencias sincronizadas existentes. El flujo de producto extraído está en
   [features/projects.md](features/projects.md).
-- **Sesiones:** pestañas, documento activo, enfoque, paneles y disposición en
-  pantalla dividida. Las sesiones no interpretan el estado interno de cada
-  formato.
+- **Sesiones:** pestañas, documento activo, modo **`Enfoque` (`⇧⌘F`)**, paneles
+  y disposición en pantalla dividida, con contexto opcional por espacio. Las
+  sesiones no interpretan el estado interno de cada formato.
 - **Formatos:** apertura, edición o lectura, progreso y capacidades específicas.
   PDF, EPUB, Markdown, Typst y LaTeX usan el mismo espacio de biblioteca, no una
   colección de visores independientes.
 - **Anotaciones, búsqueda, exportación y ajustes:** flujos compartidos con
   adaptadores por formato cuando el comportamiento o almacenamiento difieran.
+  El modelo unificado `annotations` absorbe y migra `bookmarks` y `comments`
+  sin pérdida (`ADR-008`).
 
 ## Estructura objetivo
 
@@ -45,11 +62,12 @@ reescritura masiva para alcanzar este árbol.
 
 ```text
 src/
-  app/                         Arranque, ventana y composición de la aplicación
+  app/                         Arranque, ventana, onboarding simulado y composición
   features/
+    spaces/                    Espacios múltiples, selector Biblioteca y config por espacio
     library/                   Biblioteca, carpetas y papelera
     projects/                  Proyectos y vínculos con documentos
-    sessions/                  Pestañas, foco y pantalla dividida
+    sessions/                  Pestañas, modo Enfoque y pantalla dividida
     annotations/                Herramientas y organización de anotaciones
     search/                    Búsqueda en biblioteca y documentos
     editor/                    Fuente, resultado, guardado y conflictos
@@ -105,7 +123,9 @@ en un cambio posterior, con pruebas.
 El registro debe ser explícito y seguro por defecto: reconocer una extensión no
 significa que el formato ya pueda abrirse, editarse o compilarse. La admisión de
 archivos en Rust sigue siendo la autoridad para las operaciones de archivos; la
-validación del frontend solo mejora la experiencia de usuario.
+validación del frontend solo mejora la experiencia de usuario. El contrato cubre
+los 5 formatos objetivo: `pdf`, `epub`, `markdown`, `typst` y `latex` (este
+último debe añadirse a `DocumentKind`).
 
 Cada módulo declara un identificador estable, extensiones admitidas, capacidades
 (leer, editar, anotar, buscar, compilar y dividir vista) y la vista o editor que
@@ -119,16 +139,22 @@ metadatos de biblioteca. La posición específica —página PDF, CFI EPUB o cur
 del editor— pertenece al módulo. Su serialización debe tener versión para poder
 migrarla sin invalidar los documentos existentes.
 
-### Proyectos, biblioteca y sesiones
+### Proyectos, espacios, biblioteca y sesiones
 
-Los proyectos se modelan como entidades propias con una relación explícita con
-documentos. No se reutiliza `folders` ni se sobrecarga `category_id` para
-representarlos. Las migraciones nuevas son aditivas, conservan las bases de datos
-existentes y tienen pruebas de actualización desde el esquema actual.
+Los proyectos y los espacios se modelan como entidades propias (`projects` y
+`spaces`) compartiendo el inventario único `documents` sin duplicar archivos en
+disco. No se reutiliza `folders` ni se sobrecarga `category_id` para
+representarlos. El versionado SQLite se gobierna exclusivamente mediante
+**`sqlx::migrate!` (`0014+`)**, con copia de seguridad automática de `ioun.db`
+antes de aplicar migraciones pendientes, guarda `DbSchemaTooNew` ante downgrade y
+`export_version` independiente en exportaciones/ZIP (`ADR-001`). Cada migración
+es aditiva, conserva las bases existentes y se añade únicamente junto a su
+primer consumidor (`D4`).
 
-La sesión común gestiona ciclo de vida, pestañas, foco y distribución. Cada
-módulo aporta y restaura solo su estado serializable; así el ciclo de hibernación
-no depende de PDF ni de otro formato concreto.
+La sesión común gestiona ciclo de vida, pestañas, modo `Enfoque`, contexto de
+espacio y distribución. Cada módulo aporta y restaura solo su estado
+serializable; así el ciclo de hibernación no depende de PDF ni de otro formato
+concreto.
 
 ### Edición, compilación y datos locales
 
@@ -157,27 +183,55 @@ escritura incidental desde un componente visual.
 5. El estado específico del formato se versiona y se valida al cargar. Los
    errores se conservan como errores tipados/accionables, no como valores vacíos
    que aparenten éxito.
-6. La apariencia (tema claro/oscuro) usa tokens semánticos compartidos. El tema
-   de la aplicación y el aspecto propio del contenido, como el papel del PDF,
-   son ajustes distintos.
+6. La apariencia (tema claro/oscuro) usa tokens semánticos compartidos (8
+   colecciones activas, 149 variables, Motion v2). El tema de la aplicación, la
+   configuración general o por espacio y el aspecto propio del contenido (como
+   el papel del PDF) son ajustes distintos.
+
+## Contrato de superficies
+
+- Los límites entre planos de chrome son separadores estructurales:
+  `1px solid var(--border)`, sin `box-shadow` (`showShadowBehindNode: false`).
+- Las superficies elevadas (barras flotantes `44 px`, menús, popovers, modales,
+  toasts) usan `--shadow` o `--shadow-lg`, mantienen `1px solid var(--border)` y
+  proyectan la elevación detrás del nodo (`showShadowBehindNode: true`).
+- Las páginas/documentos usan `--shadow-page` como elevación/3; no reutilizan
+  sombras de menú/modal.
+- `--border-strong` (`#8A94A6` claro / `#596375` oscuro) es exclusivo de fondos
+  donde `--border` pierde contraste, como fotos o `--surface-paper-warm`
+  (`#F7F3E9` claro / `#1D1B17` oscuro); no es una línea decorativa ni reemplaza
+  el hairline por defecto.
+- La barra flotante única (`44 px`, radio `22 px`) admite divisores verticales
+  discretos entre grupos funcionales (como en `V5-142`) y un único acento
+  activo de formato.
+- El QA debe comprobar el mismo contrato en claro y oscuro. El inventario visual
+  se mantiene centralizado en el sistema de diseño y no como overrides locales
+  ad hoc en componentes.
 
 ## Orden de implementación ratificado
 
-1. Estabilizar la base, errores y migraciones; definir el contrato de formatos
-   y conservar PDF como implementación de referencia.
+1. Estabilizar la base, errores (`IounError`), migraciones `sqlx` (`0014+` con
+   copia pre-migración y `DbSchemaTooNew`) y base del modelo `spaces`; definir
+   el contrato de formatos (incluyendo `latex`) y conservar PDF como referencia.
 2. Completar EPUB y Markdown, en ese orden según el plan maestro, como flujos
-   verticales de biblioteca, lectura/edición y restauración de estado.
-3. Añadir anotaciones compartidas y política de guardado/exportación por formato.
+   verticales de biblioteca, lectura/edición, selector de espacios, modo
+   `Enfoque (⇧⌘F)` y restauración de estado.
+3. Añadir anotaciones compartidas (`annotations` absorbiendo `bookmarks` y
+   `comments`), política de guardado/exportación por formato (`ADR-016`) y
+   precedencia flexible general o por espacio.
 4. Añadir compilación local Typst/LaTeX para documentos individuales bajo una
    raíz autorizada; todavía sin configuración de proyecto.
-5. Completar sesiones, datos, accesibilidad, robustez y distribución para v1.0.
+5. Completar sesiones por espacio, configuración inicial con simulador en vivo
+   (`V5-31`), datos, accesibilidad, robustez y distribución para v1.0.
 6. En v1.1, añadir proyectos, temas, vista dividida y su integración con
-   compilación/exportación, manteniendo proyecto separado de carpeta y categoría.
+   compilación/exportación, manteniendo proyecto separado de espacio, carpeta y
+   categoría. Los módulos opt-in no bloqueantes (Vida lectora, inteligencia
+   local, LAN) se activan tras sus propios gates de seguridad y producto.
 
 Cada paso se entrega como flujo completo, no como una pantalla aislada: modelo,
 migración cuando aplique, caso de uso, interfaz, estados de error y pruebas.
-Los 130 estados del diseño sirven como cobertura de flujos y transiciones; no
-requieren 130 implementaciones independientes.
+Las 147 pantallas canónicas de V5 sirven como cobertura de flujos y
+transiciones; no requieren una implementación independiente por cada frame.
 
 ## Pruebas que protegen la estructura
 

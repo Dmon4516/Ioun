@@ -1,3 +1,11 @@
+//! Vigilancia del sistema de archivos para mantener sincronizada la biblioteca.
+//!
+//! Observa recursivamente las raíces de carpetas vinculadas (`kind = 'synced'`)
+//! y de forma no recursiva los directorios contenedores de documentos sueltos.
+//! Agrupa ráfagas de eventos durante 200 ms, empareja renombrados para
+//! actualizar rutas en la base de datos, resincroniza únicamente las rutas
+//! afectadas y emite `library-changed` al frontend cuando hay cambios reales.
+
 use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     event::{ModifyKind, RenameMode},
@@ -11,16 +19,36 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, mpsc};
 
+/// Estado interno protegido por mutex del observador `notify` activo.
 struct WatcherState {
+    /// Instancia del watcher nativo proporcionado por `notify`.
     watcher: RecommendedWatcher,
+    /// Conjunto de directorios vigilados actualmente junto con su modo de recursividad.
     paths: HashMap<PathBuf, RecursiveMode>,
 }
 
+/// Instancia global única del watcher del sistema de archivos.
 static WATCHER: OnceLock<Mutex<WatcherState>> = OnceLock::new();
 
-/// Clasifica un evento en "relevante" (afecta a la biblioteca) o "ignorable"
-/// (accesos, metadatos, cierres). Solo los relevantes justifican un
+/// Clasifica un evento del sistema de archivos en relevante (afecta a la
+/// biblioteca) o ignorable (accesos, metadatos, otros).
+///
+/// Solo los eventos relevantes justifican una resincronización y la emisión de
 /// `library-changed`.
+///
+/// # Parámetros
+///
+/// - `event`: evento emitido por `notify`.
+///
+/// # Retorno
+///
+/// `true` para creaciones, eliminaciones, cambios de nombre/datos o eventos
+/// genéricos (`Any`); `false` para accesos, metadatos y `Other`.
+///
+/// # Casos límite
+///
+/// - Variantes futuras de `ModifyKind` no contempladas se ignoran por defecto
+///   (`_ => false`).
 fn is_relevant(event: &Event) -> bool {
     match &event.kind {
         EventKind::Create(_) => true,
@@ -40,11 +68,43 @@ fn is_relevant(event: &Event) -> bool {
     }
 }
 
+/// Inicia la vigilancia de archivos y lanza el bucle asíncrono que procesa
+/// lotes de eventos con debounce.
+///
+/// Crea un canal ilimitado para desacoplar el callback de `notify` del runtime
+/// de Tokio, registra el estado global en `WATCHER`, calcula las rutas
+/// iniciales mediante `refresh` y lanza una tarea que espera 200 ms por ráfaga
+/// antes de emparejar renombrados y resincronizar.
+///
+/// # Parámetros
+///
+/// - `app`: identificador de la aplicación Tauri usado para sincronizar la
+///   biblioteca y emitir `library-changed`.
+///
+/// # Retorno
+///
+/// `Ok(())` si el watcher quedó iniciado o ya estaba activo previamente.
+///
+/// # Errores
+///
+/// Devuelve un error textual si falla la creación del watcher nativo, el
+/// registro en `WATCHER` o la primera actualización de rutas en `refresh`.
+///
+/// # Casos límite
+///
+/// - Es idempotente cuando `WATCHER` ya contiene una instancia: devuelve
+///   `Ok(())` sin duplicar tareas.
+/// - Los errores al actualizar rutas renombradas, resincronizar o refrescar
+///   el watcher se registran en `stderr` sin detener el bucle principal.
+/// - Si todos los eventos de una ráfaga son irrelevantes (accesos o
+///   metadatos), `changed_paths` queda vacío y se omite el escaneo de la
+///   biblioteca.
 pub async fn start(app: AppHandle) -> Result<(), String> {
     if WATCHER.get().is_some() {
         return Ok(());
     }
 
+    // Canal sin bloqueo: el hilo interno de `notify` solo encola eventos.
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| match result {
         Ok(event) => {
@@ -64,6 +124,8 @@ pub async fn start(app: AppHandle) -> Result<(), String> {
 
     tauri::async_runtime::spawn(async move {
         while let Some(first) = receiver.recv().await {
+            // Ventana de coalescencia de 200 ms para agrupar ráfagas de cambios
+            // (por ejemplo, escrituras atómicas o pares `From`/`To` de rename).
             let mut events = vec![first];
             tokio::time::sleep(Duration::from_millis(200)).await;
             while let Ok(event) = receiver.try_recv() {
@@ -87,6 +149,7 @@ pub async fn start(app: AppHandle) -> Result<(), String> {
                 }
             }
 
+            // Aplica cada rename detectado en BD antes de sincronizar las carpetas.
             for (old_path, new_path) in renames {
                 changed_paths.push(old_path.clone());
                 changed_paths.push(new_path.clone());
@@ -115,6 +178,7 @@ pub async fn start(app: AppHandle) -> Result<(), String> {
                     }
                 }
             }
+            // Recalcula las rutas vigiladas por si se añadieron, movieron o quitaron carpetas.
             if let Err(error) = refresh().await {
                 eprintln!("[fs-watcher] No se pudieron actualizar las rutas vigiladas: {error}");
             }
@@ -126,11 +190,38 @@ pub async fn start(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Reconcilia el conjunto de rutas vigiladas por `notify` con el estado actual
+/// de la base de datos.
+///
+/// Vigila recursivamente cada carpeta raíz sincronizada (y de forma no
+/// recursiva su directorio padre para detectar renombrados de la propia raíz).
+/// Para documentos fuera de esas raíces, vigila de forma no recursiva su
+/// directorio padre y abuelo.
+///
+/// # Retorno
+///
+/// `Ok(())` al completar la conciliación o si el watcher aún no fue iniciado.
+///
+/// # Errores
+///
+/// Devuelve un error textual si la base de datos no está disponible o falla
+/// alguna de las consultas SQL sobre `folders` o `documents`.
+///
+/// # Casos límite
+///
+/// - Si `WATCHER` aún no está inicializado, retorna `Ok(())` sin hacer nada.
+/// - Los directorios que dejaron de existir en disco (`!path.is_dir()`) se
+///   omiten al registrar nuevas vigilancias.
+/// - Si un directorio cambia entre modo recursivo y no recursivo, se retira
+///   primero con `unwatch` antes de volver a registrarlo.
+/// - Los errores individuales de `watch`/`unwatch` se registran en `stderr` sin
+///   abortar el resto de rutas.
 pub async fn refresh() -> Result<(), String> {
     let Some(state) = WATCHER.get() else {
         return Ok(());
     };
     let pool = crate::db::pool().await.map_err(|error| error.to_string())?;
+    // Consulta raíces sincronizadas de primer nivel y documentos activos o recientes.
     let roots: Vec<String> = sqlx::query_scalar(
         "SELECT path FROM folders WHERE kind = 'synced' AND parent_id IS NULL AND path IS NOT NULL",
     )
@@ -145,6 +236,8 @@ pub async fn refresh() -> Result<(), String> {
 
     let mut desired = HashMap::new();
     let mut recursive_roots = Vec::new();
+    // Las raíces sincronizadas requieren vigilancia recursiva; su padre se vigila
+    // sin recursión para captar renames o eliminaciones de la propia raíz.
     for root in roots {
         let path = PathBuf::from(root);
         recursive_roots.push(path.clone());
@@ -155,6 +248,8 @@ pub async fn refresh() -> Result<(), String> {
                 .or_insert(RecursiveMode::NonRecursive);
         }
     }
+    // Documentos ya cubiertos por una raíz recursiva se omiten; para el resto
+    // se vigilan su padre y su abuelo en modo no recursivo.
     for document in documents {
         let document_path = Path::new(&document);
         if recursive_roots
@@ -176,7 +271,10 @@ pub async fn refresh() -> Result<(), String> {
         }
     }
 
+    // Adquiere el mutex después de terminar las consultas SQL para no bloquear
+    // otras operaciones durante E/S de base de datos.
     let mut state = state.lock().await;
+    // Deja de vigilar rutas que ya no pertenecen al conjunto deseado.
     let removed: Vec<PathBuf> = state
         .paths
         .keys()
@@ -193,6 +291,7 @@ pub async fn refresh() -> Result<(), String> {
         state.paths.remove(&path);
     }
 
+    // Alta o cambio de modo de vigilancia para las rutas deseadas.
     for (path, mode) in desired {
         if state.paths.get(&path) == Some(&mode) {
             continue;
@@ -222,9 +321,33 @@ pub async fn refresh() -> Result<(), String> {
     Ok(())
 }
 
+/// Extrae pares `(ruta_origen, ruta_destino)` de eventos de renombrado dentro
+/// de una ráfaga y devuelve los índices de eventos consumidos.
+///
+/// Soporta tanto eventos unificados (`RenameMode::Both` / `RenameMode::Any`
+/// con dos rutas) como secuencias separadas `RenameMode::From` seguidas de
+/// `RenameMode::To` emparejadas en orden FIFO.
+///
+/// # Parámetros
+///
+/// - `events`: secuencia de eventos capturados en la ventana de debounce.
+///
+/// # Retorno
+///
+/// Tupla con el vector de pares `(old_path, new_path)` y el conjunto de
+/// índices de `events` que quedaron emparejados y no deben reprocesarse como
+/// eventos genéricos.
+///
+/// # Casos límite
+///
+/// - Eventos `From` sin su correspondiente `To` (por ejemplo, mover un archivo
+///   fuera del árbol vigilado) no se marcan como consumidos y se procesarán como
+///   eventos relevantes ordinarios.
+/// - Eventos con un número de rutas inesperado se ignoran.
 fn rename_pairs(events: &[Event]) -> (Vec<(PathBuf, PathBuf)>, HashSet<usize>) {
     let mut pairs = Vec::new();
     let mut consumed = HashSet::new();
+    // Cola FIFO para emparejar eventos `From` y `To` emitidos por separado.
     let mut from_paths = VecDeque::new();
 
     for (index, event) in events.iter().enumerate() {

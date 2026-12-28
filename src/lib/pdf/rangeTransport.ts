@@ -1,8 +1,17 @@
+/**
+ * Transporte de datos por rangos de bytes para `pdfjs-dist` respaldado por IPC
+ * de Tauri sobre el archivo en disco.
+ *
+ * Evita que pdf.js materialice archivos PDF completos en memoria cuando se
+ * sirven con un esquema personalizado (`ioun-pdf://`), leyendo únicamente los
+ * bloques solicitados mediante `requestDataRange`.
+ */
 import type { PDFDataRangeTransport } from "pdfjs-dist";
 import { readPdfRange } from "$lib/tauri/commands";
 
 /**
- * Transporte por rangos sobre el disco.
+ * Crea una instancia de transporte por rangos sobre el disco que hereda de la
+ * clase `PDFDataRangeTransport` del módulo `pdfjs-dist` ya cargado.
  *
  * pdf.js solo añade la cabecera `Range` cuando la URL es `http(s)`
  * (`isHttp` en su `NetworkManager`), así que con el esquema propio
@@ -22,23 +31,55 @@ import { readPdfRange } from "$lib/tauri/commands";
  * importada aquí obligaría a importar `pdfjs-dist` de forma estática, y eso
  * arrastra pdf.js (334 KB) al chunk inicial, cuando `loader.ts` lo carga aparte
  * con `import()` a propósito. Con la fábrica, la clase base se pasa ya cargada.
+ *
+ * @param base Constructor `PDFDataRangeTransport` proveniente del chunk dinámico de `pdfjs-dist`.
+ * @param path Ruta absoluta del PDF en disco que se pasa al comando Rust `readPdfRange`.
+ * @param length Longitud total del archivo PDF en bytes.
+ * @returns Instancia de `PDFDataRangeTransport` lista para pasarse a `pdfjs.getDocument({ range })`.
+ *
+ * Casos contemplados:
+ * - Si el transporte es abortado (`abort()`), ignora nuevas solicitudes y descarta
+ *   respuestas IPC que lleguen tardíamente.
+ * - Si una lectura IPC falla, marca el transporte en estado fallido (`#failed`)
+ *   y entrega `failureChunk()` a esta y a todas las solicitudes posteriores en
+ *   una microtarea para que pdf.js rechace la promesa en lugar de colgarse.
+ * - El progreso reportado se acota con `Math.min(..., this.length)` para no exceder el tamaño total.
  */
 export function createRangeTransport(
   base: typeof PDFDataRangeTransport,
   path: string,
   length: number,
 ): PDFDataRangeTransport {
+  /** Subclase dinámica que vincula las peticiones de rango de pdf.js con el backend Tauri. */
   class RangeTransport extends base {
+    /** Ruta absoluta del archivo PDF en disco. */
     #path = path;
+    /** Bandera que impide procesar peticiones o respuestas tras `abort()`. */
     #aborted = false;
+    /** Indica si una lectura previa falló y debe responderse inmediatamente con fallo. */
     #failed = false;
 
+    /**
+     * Inicializa el transporte con `initialData = null` y `progressiveDone = true`
+     * para forzar acceso exclusivamente por rangos desde el primer bloque.
+     */
     constructor() {
       // `initialData` vacío: el primer bloque también se pide por rango, así que
       // no se duplica la lectura del encabezado.
       super(length, null, true);
     }
 
+    /**
+     * Atiende la petición de un intervalo de bytes `[begin, end)` hecha por pdf.js.
+     *
+     * @param begin Desplazamiento inicial en bytes (inclusivo).
+     * @param end Desplazamiento final en bytes (exclusivo).
+     *
+     * Casos límite:
+     * - Si `#aborted` es `true`, ignora la solicitud.
+     * - Si `#failed` es `true`, responde en una microtarea porque pdf.js registra
+     *   el lector justo después de invocar `requestDataRange`.
+     */
     override requestDataRange(begin: number, end: number): void {
       if (this.#aborted) return;
       // Una lectura ya falló: lo que pida a partir de ahora se cierra igual en
@@ -52,15 +93,28 @@ export function createRangeTransport(
       void this.#read(begin, end);
     }
 
+    /**
+     * Marca el transporte como abortado para silenciar lecturas pendientes y futuras.
+     */
     override abort(): void {
       this.#aborted = true;
     }
 
-    /** Expuesto para las pruebas. */
+    /** Indica si el transporte fue abortado. Expuesto para las pruebas. */
     get aborted(): boolean {
       return this.#aborted;
     }
 
+    /**
+     * Lee el rango `[begin, end)` por IPC desde Rust y entrega los bytes a pdf.js.
+     *
+     * @param begin Desplazamiento inicial en bytes.
+     * @param end Desplazamiento final en bytes.
+     *
+     * Casos límite:
+     * - Si `abort()` ocurre mientras espera la respuesta IPC, descarta el buffer sin llamar a `onDataRange`.
+     * - Ante error IPC, registra el fallo y delega en `#failRead` para destrabar al lector de pdf.js.
+     */
     async #read(begin: number, end: number): Promise<void> {
       let chunk: Uint8Array;
       try {
@@ -87,6 +141,8 @@ export function createRangeTransport(
      * como «todavía no hay datos» y sigue esperando. Lo único que hace terminar la
      * espera con un error real (que `getDocument().promise` rechaza) es entregarle
      * al rango bytes que no puede analizar.
+     *
+     * @param begin Desplazamiento inicial del rango que falló.
      */
     #failRead(begin: number): void {
       this.#failed = true;
@@ -97,7 +153,12 @@ export function createRangeTransport(
   return new RangeTransport();
 }
 
-/** Indica a pdf.js que el bloque no se pudo leer. Ver `#failRead`. */
+/**
+ * Construye el payload sentinela de un byte usado para desbloquear un rango
+ * fallido y forzar un error real en pdf.js. Ver `#failRead`.
+ *
+ * @returns `Uint8Array` de longitud 1 inicializado a cero.
+ */
 function failureChunk(): Uint8Array {
   return new Uint8Array(1);
 }

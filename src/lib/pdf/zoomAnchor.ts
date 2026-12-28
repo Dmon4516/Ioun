@@ -1,22 +1,50 @@
 /**
- * Preserva el punto bajo el cursor al cambiar el zoom.
+ * Utilidades geométricas para preservar el punto visual bajo el cursor (o el
+ * centro del viewport) al cambiar el zoom del visor PDF.
  *
- * 1. Antes del cambio: `captureAnchor()` guarda la posición del cursor
- *    relativa a una página concreta.
- * 2. Tras el re-layout: `restoreAnchor()` recoloca el scroll para que
- *    ese mismo punto relativo quede bajo el cursor original.
+ * Flujo en dos pasos:
+ * 1. Antes del cambio: `captureAnchor()` o `captureAnchorCenter()` guarda la
+ *    posición relativa a una página concreta (`.page-slot[data-page]`).
+ * 2. Tras el re-layout: `restoreAnchor()` recalcula y ajusta `scrollLeft` /
+ *    `scrollTop` de forma instantánea (`scroll-behavior: auto !important`) para
+ *    que ese mismo punto relativo permanezca en la posición original.
  */
 
+/** Referencia geométrica capturada de un punto sobre una página antes de escalarla. */
 export interface ZoomAnchor {
+  /** Número de página (base 1) tomado de `data-page`. */
   page: number;
+  /** Coordenada X del punto relativa al borde izquierdo del slot antes del zoom. */
   relX: number;
+  /** Coordenada Y del punto relativa al borde superior del slot antes del zoom. */
   relY: number;
+  /** Ancho del slot en píxeles antes del zoom. */
   oldWidth: number;
+  /** Alto del slot en píxeles antes del zoom. */
   oldHeight: number;
+  /** Coordenada X del punto relativa al borde izquierdo del contenedor de scroll. */
   viewportX: number;
+  /** Coordenada Y del punto relativa al borde superior del contenedor de scroll. */
   viewportY: number;
 }
 
+/**
+ * Captura un ancla de zoom en las coordenadas de pantalla del cursor.
+ *
+ * @param areaEl Contenedor desplazable del visor que aloja los `.page-slot`.
+ * @param clientX Coordenada X del puntero en el viewport del navegador.
+ * @param clientY Coordenada Y del puntero en el viewport del navegador.
+ * @returns El `ZoomAnchor` capturado, o `null` si el punto está fuera de `areaEl`
+ *          o no hay ningún slot válido visible.
+ *
+ * Casos contemplados:
+ * - Si el cursor está fuera del rectángulo de `areaEl`, devuelve `null`.
+ * - Primero intenta `document.elementFromPoint` verificando que el `.page-slot`
+ *   encontrado pertenezca a `areaEl`.
+ * - Si el cursor cae en el hueco entre páginas o en un overlay, busca el slot
+ *   visible que intersecta `areaEl` con menor distancia euclidiana al cuadrado.
+ * - Descarta slots con número de página no finito o dimensiones `<= 0`.
+ */
 export function captureAnchor(
   areaEl: HTMLElement,
   clientX: number,
@@ -32,9 +60,11 @@ export function captureAnchor(
 
   const el = document.elementFromPoint(clientX, clientY);
   let slot = el?.closest(".page-slot") as HTMLElement | null;
+  // Asegurar que el slot encontrado pertenece a este visor (no a otro panel/overlay).
   if (slot && !areaEl.contains(slot)) slot = null;
 
   if (!slot) {
+    // Respaldo: seleccionar la página visible más cercana al puntero (p. ej. si está sobre un margen).
     let nearestDistance = Number.POSITIVE_INFINITY;
     for (const candidate of areaEl.querySelectorAll<HTMLElement>(".page-slot[data-page]")) {
       const rect = candidate.getBoundingClientRect();
@@ -47,6 +77,7 @@ export function captureAnchor(
         rect.top > areaRect.bottom
       ) continue;
 
+      // Distancia al borde más cercano del rectángulo (0 si el punto cae dentro).
       const dx = Math.max(rect.left - clientX, 0, clientX - rect.right);
       const dy = Math.max(rect.top - clientY, 0, clientY - rect.bottom);
       const distance = dx * dx + dy * dy;
@@ -76,6 +107,24 @@ export function captureAnchor(
   };
 }
 
+/**
+ * Recoloca el scroll de `areaEl` tras un cambio de escala para que el punto
+ * representado por `anchor` conserve su posición en el viewport.
+ *
+ * @param areaEl Contenedor desplazable del visor.
+ * @param anchor Ancla capturada previamente al cambio de escala.
+ * @returns `true` si el slot existía con dimensiones válidas y se aplicó el ajuste;
+ *          `false` en caso contrario.
+ *
+ * Casos contemplados:
+ * - Si el slot fue desmontado o alguna dimensión antigua/nueva es `<= 0`, devuelve `false`.
+ * - Escala `relX`/`relY` proporcionalmente al nuevo tamaño del slot y acota el
+ *   scroll destino a `[0, maxLeft]` y `[0, maxTop]`.
+ * - Fuerza temporalmente `scroll-behavior: auto !important` y restaura siempre
+ *   el valor y prioridad originales en el bloque `finally` para evitar animación
+ *   no deseada durante el reanclaje.
+ * - Ignora microajustes `<= 0.05` px para evitar escrituras de scroll innecesarias.
+ */
 export function restoreAnchor(areaEl: HTMLElement, anchor: ZoomAnchor): boolean {
   const slot = areaEl.querySelector<HTMLElement>(
     `.page-slot[data-page="${anchor.page}"]`,
@@ -93,6 +142,7 @@ export function restoreAnchor(areaEl: HTMLElement, anchor: ZoomAnchor): boolean 
   const scaleX = slotRect.width / anchor.oldWidth;
   const scaleY = slotRect.height / anchor.oldHeight;
   const areaRect = areaEl.getBoundingClientRect();
+  // Nueva posición del punto anclado respecto al origen visible de `areaEl`.
   const pointX = slotRect.left - areaRect.left + anchor.relX * scaleX;
   const pointY = slotRect.top - areaRect.top + anchor.relY * scaleY;
   const maxLeft = Math.max(0, areaEl.scrollWidth - areaEl.clientWidth);
@@ -109,6 +159,7 @@ export function restoreAnchor(areaEl: HTMLElement, anchor: ZoomAnchor): boolean 
   const previousScrollPriority = areaEl.style.getPropertyPriority("scroll-behavior");
 
   try {
+    // Anular temporalmente `scroll-behavior: smooth` para que el reanclaje sea síncrono.
     areaEl.style.setProperty("scroll-behavior", "auto", "important");
     if (Math.abs(areaEl.scrollLeft - targetLeft) > 0.05) areaEl.scrollLeft = targetLeft;
     if (Math.abs(areaEl.scrollTop - targetTop) > 0.05) areaEl.scrollTop = targetTop;
@@ -124,8 +175,19 @@ export function restoreAnchor(areaEl: HTMLElement, anchor: ZoomAnchor): boolean 
 }
 
 /**
- * Igual que `captureAnchor` pero tomando el centro del área visible
- * (para zooms disparados por teclado o botones, sin cursor).
+ * Igual que `captureAnchor` pero tomando el centro del área visible interior
+ * (descontando padding), pensado para zooms disparados por teclado o botones.
+ *
+ * @param areaEl Contenedor desplazable del visor.
+ * @returns El `ZoomAnchor` sobre la página más cercana al centro visible, o
+ *          `null` si no hay ninguna página válida.
+ *
+ * Casos contemplados:
+ * - Calcula el centro descontando `paddingLeft/Right/Top/Bottom` computados.
+ * - Si no encuentra un slot visible en la búsqueda directa, delega en `captureAnchor`
+ *   con las coordenadas del centro como respaldo.
+ * - Acota `anchorX`/`anchorY` al interior del rectángulo del slot elegido para
+ *   que `relX`/`relY` siempre representen un punto real dentro de la página.
  */
 export function captureAnchorCenter(areaEl: HTMLElement): ZoomAnchor | null {
   const rect = areaEl.getBoundingClientRect();
@@ -166,6 +228,7 @@ export function captureAnchorCenter(areaEl: HTMLElement): ZoomAnchor | null {
   if (!nearestSlot) return captureAnchor(areaEl, clientX, clientY);
 
   const slotRect = nearestSlot.getBoundingClientRect();
+  // Clampear al borde del slot si el centro del viewport cayó en el margen entre páginas.
   const anchorX = Math.min(slotRect.right, Math.max(slotRect.left, clientX));
   const anchorY = Math.min(slotRect.bottom, Math.max(slotRect.top, clientY));
   const page = Number(nearestSlot.dataset.page);

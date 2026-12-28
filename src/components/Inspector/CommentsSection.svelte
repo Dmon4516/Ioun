@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * @module CommentsSection
+   * Sección colapsable del inspector dedicada a consultar, crear y eliminar
+   * comentarios asociados a un documento (con página opcional).
+   *
+   * Gestiona la concurrencia de recargas mediante un token de generación para
+   * evitar mezclar comentarios al alternar rápidamente entre documentos.
+   */
   import type { Comment } from "$lib/types";
   import {
     listComments, addComment, deleteComment,
@@ -23,7 +31,19 @@
 
   let refreshGeneration = 0;
 
+  /**
+   * Obtiene del backend los comentarios asociados al documento especificado.
+   *
+   * @param id Identificador único del documento.
+   * @returns Promesa que finaliza una vez actualizado el estado local o descartada la respuesta.
+   *
+   * Casos contemplados:
+   * - Solicitudes concurrentes/obsoletas: compara `token` con `refreshGeneration` antes
+   *   de mutar `items` o `loading` para ignorar resultados rezagados.
+   * - Error IPC: lo registra en consola y limpia `items` si sigue siendo la carga vigente.
+   */
   async function refresh(id: string) {
+    // Evita condiciones de carrera si `docId` cambia antes de resolver la llamada IPC.
     const token = ++refreshGeneration;
     loading = true;
     try {
@@ -39,6 +59,7 @@
     }
   }
 
+  // Reinicia la lista visible y dispara la carga al cambiar el documento del inspector.
   $effect(() => {
     const id = docId;
     items = [];
@@ -46,6 +67,18 @@
     void refresh(id);
   });
 
+  /**
+   * Valida el texto y la página opcional del formulario, y persiste un nuevo comentario.
+   *
+   * @returns Promesa que se resuelve tras guardar y recargar, o antes si falla la validación.
+   *
+   * Casos límite:
+   * - Texto vacío o solo espacios: retorna sin mostrar error ni enviar petición.
+   * - Página opcional vacía: se almacena como `null` (comentario general del documento).
+   * - Página no finita o menor que 1: muestra toast informativo y conserva el formulario abierto.
+   * - Página decimal válida >= 1: se redondea con `Math.round`.
+   * - Error IPC: notifica con toast y mantiene el borrador para permitir reintento.
+   */
   async function save() {
     const text = draftText.trim();
     if (!text) return;
@@ -62,6 +95,7 @@
     busy = true;
     try {
       await addComment(docId, page, text);
+      // Restablece y pliega el editor únicamente después de confirmar la persistencia.
       draftText = "";
       draftPage = "";
       addOpen = false;
@@ -74,6 +108,16 @@
     }
   }
 
+  /**
+   * Pide confirmación al usuario y elimina el comentario indicado.
+   *
+   * @param id Identificador único del comentario a eliminar.
+   * @returns Promesa que concluye al cancelar el diálogo o al recargar tras el borrado.
+   *
+   * Casos contemplados:
+   * - Cancelación en `confirmDialog`: no realiza ninguna llamada al backend.
+   * - Fallo IPC: se captura y registra en consola.
+   */
   async function remove(id: string) {
     if (!(await confirmDialog("¿Eliminar este comentario?"))) return;
     try {
@@ -84,14 +128,34 @@
     }
   }
 
+  /**
+   * Desplaza el visor a la página vinculada al comentario, si existe.
+   *
+   * @param page Número de página destino (base 1) o `null` para comentarios sin página.
+   *
+   * Casos límite:
+   * - Si `page` es `null` o `0`, no dispara navegación.
+   */
   function goTo(page: number | null) {
     if (page) requestScrollToPage(page, true);
   }
 
+  /**
+   * Rellena el campo de página del borrador con la página actual de la pestaña activa.
+   *
+   * Casos contemplados:
+   * - Si no hay pestaña activa, inserta `"1"` como valor por defecto.
+   */
   function addCurrentPage() {
     draftPage = String(activeTab?.page ?? 1);
   }
 
+  /**
+   * Formatea una marca temporal en milisegundos según la configuración regional del entorno.
+   *
+   * @param ms Marca de tiempo Unix en milisegundos.
+   * @returns Fecha legible en formato local.
+   */
   function formatDate(ms: number): string {
     return new Date(ms).toLocaleDateString();
   }

@@ -1,4 +1,12 @@
 <script lang="ts" module>
+  /**
+   * Registro estático de iconografía vectorial (SVG sobre rejilla `24×24`)
+   * compartida por toda la interfaz de Ioun.
+   */
+
+  /**
+   * Identificador semántico de cada icono disponible en el registro interno `paths`.
+   */
   export type IconName =
     | "search" | "folder" | "book" | "info" | "settings" | "close"
     | "arrow-up" | "arrow-down" | "minus" | "plus" | "grid" | "file"
@@ -6,6 +14,10 @@
     | "fit" | "layers" | "sun" | "moon" | "monitor" | "comment"
     | "chevron-right" | "folder-open";
 
+  /**
+   * Mapa de nombre de icono a primitivas SVG internas que se inyectan dentro del `<svg>`.
+   * Todos los trazos asumen `viewBox="0 0 24 24"` y `stroke="currentColor"`.
+   */
   const paths: Record<IconName, string> = {
     "search": '<circle cx="11" cy="11" r="6"></circle><path d="M20 20l-4.2-4.2"></path>',
     "folder": '<path d="M3.5 7.5a2 2 0 0 1 2-2h4.1l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"></path>',
@@ -35,12 +47,23 @@
 </script>
 
 <script lang="ts">
+  /**
+   * Renderiza un icono SVG decorativo (`aria-hidden="true"`) a partir del
+   * diccionario estático de primitivas definido en el bloque `module`.
+   *
+   * Casos contemplados:
+   * - Si `name` no existe en `paths` en tiempo de ejecución, se devuelve una cadena
+   *   vacía y el `<svg>` queda en blanco sin lanzar excepción.
+   */
+
+  /** Propiedades del icono: nombre registrado, tamaño en píxeles y grosor de trazo. */
   let {
     name,
     size = 16,
     strokeWidth = 1.9,
   }: { name: IconName; size?: number; strokeWidth?: number } = $props();
 
+  // Resuelve las primitivas SVG correspondientes; usa cadena vacía como respaldo seguro.
   const html = $derived(paths[name] ?? "");
 </script>
 

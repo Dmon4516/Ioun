@@ -1,4 +1,13 @@
 <script lang="ts">
+  /**
+   * Panel principal de la barra lateral de navegación de Ioun.
+   *
+   * Coordina las secciones de Archivos (árbol jerárquico `FileTree` o vista por
+   * categorías `CategoryView`) y Recientes (`RecentList`), el menú para añadir
+   * PDF o carpetas (temporales y sincronizadas), la importación concurrente de
+   * archivos con progreso en vivo, el acceso a la papelera y el cierre automático
+   * del modo peek cuando la barra está oculta.
+   */
   import { clickOutside, scrollbar } from "$lib/actions";
   import { ui, sidebarPeek, sidebarView } from "$lib/stores/ui.svelte";
   import { settings } from "$lib/stores/settings.svelte";
@@ -32,10 +41,28 @@
   let importingFiles = $state(false);
   let importProgress = $state({ complete: 0, total: 0, failed: 0 });
 
+  /**
+   * Recarga la estructura completa de la biblioteca desde el backend.
+   *
+   * @returns Promesa resuelta cuando el store de biblioteca queda sincronizado.
+   */
   async function refreshLibrary() {
     await reloadLibrary();
   }
 
+  /**
+   * Abre el selector de PDF e importa los archivos elegidos con concurrencia acotada.
+   *
+   * @returns Promesa resuelta cuando todos los lotes finalizan y se restablece el estado de progreso.
+   *
+   * Casos contemplados / límite:
+   * - Cierra el menú `"add"` inmediatamente y aborta sin cambios si el diálogo no devuelve rutas.
+   * - Limita las llamadas IPC simultáneas a `concurrency = 3` conservando el orden de apertura
+   *   en el arreglo `added` para abrir las pestañas en secuencia determinista sin robar el foco.
+   * - Si falla un archivo concreto, incrementa `importProgress.failed` sin detener los demás.
+   * - Aplica `enforceLimits()` y recarga la biblioteca tras abrir los documentos válidos.
+   * - El bloque `finally` garantiza desactivar `importingFiles` y reiniciar contadores incluso ante error global.
+   */
   async function handleAddFile() {
     menuOpen = null;
     try {
@@ -45,6 +72,7 @@
       importProgress = { complete: 0, total: paths.length, failed: 0 };
       const concurrency = 3;
       let nextIndex = 0;
+      // Arreglo indexado para preservar el orden original al abrir pestañas tras la carga paralela.
       const added = new Array<DocumentRecord | null>(paths.length).fill(null);
       const workers = Array.from({ length: Math.min(concurrency, paths.length) }, async () => {
         while (nextIndex < paths.length) {
@@ -64,6 +92,7 @@
         }
       });
       await Promise.all(workers);
+      // Se abren en segundo plano (`false`) para respetar los límites y no cambiar el foco por cada PDF.
       for (const doc of added) {
         if (doc) openDocument(doc.id, false);
       }
@@ -81,12 +110,26 @@
     }
   }
 
+  /**
+   * Crea una carpeta temporal o vincula una carpeta sincronizada del sistema de archivos.
+   *
+   * @param kind Tipo de carpeta a crear: `"temp"` (virtual en Ioun) o `"synced"` (vinculada a disco).
+   * @returns Promesa resuelta una vez creada la carpeta y refrescada la biblioteca.
+   *
+   * Casos contemplados / límite:
+   * - En modo `"synced"`, solicita la carpeta mediante `openFolderDialog()` y aborta si se cancela.
+   * - Extrae el último segmento de la ruta (soportando separadores `/` y `\`) usando
+   *   `"Carpeta sincronizada"` como respaldo si queda vacío.
+   * - Si la sincronización está pausada, avisa al usuario en lugar de lanzar `syncSyncedFolders()`.
+   * - Ante error en el IPC o diálogo, registra el fallo y muestra una notificación.
+   */
   async function handleAddFolder(kind: "temp" | "synced") {
     menuOpen = null;
     try {
       if (kind === "synced") {
         const path = await openFolderDialog();
         if (!path) return;
+        // Elimina barras finales antes de obtener el nombre base multiplataforma.
         const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || "Carpeta sincronizada";
         await addFolder(name, kind, null, path);
         await refreshLibrary();
@@ -110,18 +153,32 @@
     }
   }
 
+  /**
+   * Alterna la apertura del menú desplegable de creación de archivos y carpetas.
+   */
   function toggleAddMenu() {
     menuOpen = menuOpen === "add" ? null : "add";
   }
 
+  // Enfoca el menú de añadir al abrirse para habilitar el cierre inmediato con `Escape`.
   $effect(() => {
     if (menuOpen === "add") addMenuEl?.focus({ preventScroll: true });
   });
 
+  // Estados derivados para indicadores y habilitación de botones de cabecera.
   const collapseChevron = $derived(libraryCollapsed);
   const canRestore = $derived(tabs.recentlyClosed.length > 0);
   const hasActiveTab = $derived(getActiveTab() !== null);
 
+  /**
+   * Solicita confirmación y vacía el historial de documentos recientes.
+   *
+   * @returns Promesa resuelta al completar o cancelar el borrado.
+   *
+   * Casos contemplados / límite:
+   * - No realiza cambios si la persona cancela el diálogo de confirmación.
+   * - Ante fallo de `clearRecentHistory()`, registra el error y muestra notificación.
+   */
   async function handleClearRecent(): Promise<void> {
     if (!(await confirmDialog("¿Borrar la lista de recientes?"))) return;
     try {
@@ -133,6 +190,19 @@
     }
   }
 
+  /**
+   * Abre un documento seleccionado desde la lista de recientes y lo restaura en la biblioteca si hace falta.
+   *
+   * @param docId Identificador del documento reciente a abrir.
+   * @returns Promesa resuelta una vez restaurado (si procedía) y abierto en pestaña.
+   *
+   * Casos contemplados / límite:
+   * - Contrae la sección de recientes, expande la biblioteca y fuerza la vista `"tabs"`
+   *   para garantizar que el documento sea visible en el árbol.
+   * - Si el documento aún existe en memoria pero `inLibrary === false`, lo restaura primero
+   *   en backend, actualiza `documents.items` de forma reactiva y recarga la biblioteca.
+   * - Ante fallo en restauración o apertura, registra el error y notifica al usuario.
+   */
   async function handleRecentOpen(docId: string): Promise<void> {
     recentExpanded = false;
     libraryCollapsed = false;
@@ -151,6 +221,7 @@
     }
   }
 
+  // Si se desactivan las categorías desde ajustes, regresa automáticamente a la vista de árbol.
   $effect(() => {
     if (!settings.categoriesEnabled && sidebarView.mode === "categories") {
       sidebarView.mode = "tabs";

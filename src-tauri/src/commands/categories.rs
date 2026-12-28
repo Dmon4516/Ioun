@@ -1,5 +1,21 @@
+//! Comandos IPC para administrar categorías y su relación muchos-a-muchos con
+//! los documentos.
+//!
+//! Valida nombres y colores hexadecimales, impide eliminar la última categoría
+//! existente, archiva eliminaciones en papelera lógica y mantiene sincronizada
+//! la columna heredada `documents.category_id`.
+
 use crate::db::{self, models::Category};
 
+/// Lista todas las categorías ordenadas por su campo `position` ascendente.
+///
+/// # Retorno
+///
+/// Vector de `Category` registradas en la base de datos.
+///
+/// # Errores
+///
+/// Devuelve error textual si falla el acceso al pool o la consulta SQL.
 #[tauri::command]
 pub async fn list_categories() -> Result<Vec<Category>, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -11,11 +27,37 @@ pub async fn list_categories() -> Result<Vec<Category>, String> {
     Ok(rows)
 }
 
+/// Comprueba si una cadena representa un color hexadecimal válido con prefijo `#`.
+///
+/// Acepta longitudes de 3, 4, 6 u 8 dígitos hexadecimales ASCII (`#rgb`,
+/// `#rgba`, `#rrggbb` o `#rrggbbaa`).
+///
+/// # Parámetros
+///
+/// - `color`: cadena de color a validar.
+///
+/// # Retorno
+///
+/// `true` si cumple el formato hexadecimal esperado; `false` en caso contrario.
 fn valid_color(color: &str) -> bool {
     let hex = color.strip_prefix('#').unwrap_or("");
     matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Inserta una nueva categoría o actualiza una existente con el mismo `id`.
+///
+/// # Parámetros
+///
+/// - `category`: datos de la categoría a crear o sobrescribir.
+///
+/// # Retorno
+///
+/// `Ok(())` cuando la operación `ON CONFLICT` se ejecuta correctamente.
+///
+/// # Errores
+///
+/// Devuelve error si el nombre está vacío o solo contiene espacios, si el color
+/// no es hexadecimal válido o si falla la consulta SQL.
 #[tauri::command]
 pub async fn upsert_category(category: Category) -> Result<(), String> {
     if category.name.trim().is_empty() {
@@ -35,6 +77,27 @@ pub async fn upsert_category(category: Category) -> Result<(), String> {
     Ok(())
 }
 
+/// Elimina una categoría archivando en papelera su definición junto con la
+/// lista de documentos que la tenían asignada.
+///
+/// # Parámetros
+///
+/// - `id`: identificador de la categoría (`cat-*`) a eliminar.
+///
+/// # Retorno
+///
+/// `Ok(())` cuando la categoría fue archivada en papelera y borrada.
+///
+/// # Errores
+///
+/// Devuelve error si la categoría no existe, si es la única categoría restante
+/// en la base de datos o si falla cualquier consulta dentro de la transacción.
+///
+/// # Casos límite
+///
+/// - Garantiza la invariante de conservar al menos una categoría activa.
+/// - Los IDs de documentos afectados se guardan en la entrada de papelera para
+///   poder restaurar las asociaciones al deshacer.
 #[tauri::command]
 pub async fn delete_category(id: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -49,6 +112,7 @@ pub async fn delete_category(id: String) -> Result<(), String> {
     let Some(category) = category else {
         return Err("No se encontró la categoría".into());
     };
+    // Impide dejar la biblioteca sin categorías disponibles.
     let category_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM categories")
         .fetch_one(&mut *transaction)
         .await
@@ -57,6 +121,7 @@ pub async fn delete_category(id: String) -> Result<(), String> {
         return Err("Debe conservarse al menos una categoría".into());
     }
 
+    // Captura las relaciones actuales antes del borrado en cascada para la papelera.
     let assigned_doc_ids: Vec<String> =
         sqlx::query_scalar("SELECT doc_id FROM document_categories WHERE category_id = ?")
             .bind(&id)
@@ -84,8 +149,25 @@ pub async fn delete_category(id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds or removes one category without disturbing the document's other
-/// assignments. The legacy column is kept in sync with the first relation.
+/// Asigna o desasigna una categoría a un documento sin alterar el resto de sus
+/// categorías.
+///
+/// La columna heredada `documents.category_id` se mantiene sincronizada con la
+/// primera relación en `document_categories`.
+///
+/// # Parámetros
+///
+/// - `doc_id`: identificador del documento.
+/// - `category_id`: identificador de la categoría.
+/// - `assigned`: `true` para asignar la categoría; `false` para quitarla.
+///
+/// # Retorno
+///
+/// `Ok(())` al confirmar la transacción.
+///
+/// # Errores
+///
+/// Propaga los errores de `set_document_category_inner` o de acceso al pool.
 #[tauri::command]
 pub async fn set_document_category(
     doc_id: String,
@@ -96,6 +178,28 @@ pub async fn set_document_category(
     set_document_category_inner(pool, &doc_id, &category_id, assigned).await
 }
 
+/// Implementación transaccional de `set_document_category` parametrizada por
+/// pool para facilitar pruebas en memoria.
+///
+/// Verifica la existencia del documento y de la categoría, inserta o borra la
+/// relación en `document_categories` y sincroniza `documents.category_id`.
+///
+/// # Parámetros
+///
+/// - `pool`: pool SQLite sobre el que ejecutar la transacción.
+/// - `doc_id`: identificador del documento.
+/// - `category_id`: identificador de la categoría.
+/// - `assigned`: `true` para vincular (idempotente con `INSERT OR IGNORE`);
+///   `false` para desvincular.
+///
+/// # Retorno
+///
+/// `Ok(())` al confirmar la transacción.
+///
+/// # Errores
+///
+/// Devuelve error si el documento o la categoría no existen o falla cualquier
+/// sentencia SQL.
 pub async fn set_document_category_inner(
     pool: &sqlx::SqlitePool,
     doc_id: &str,
@@ -104,6 +208,8 @@ pub async fn set_document_category_inner(
 ) -> Result<(), String> {
     let mut transaction = pool.begin().await.map_err(|e| e.to_string())?;
 
+    // Valida ambas claves foráneas antes de mutar la tabla intermedia para
+    // devolver mensajes de error descriptivos al usuario.
     let document_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM documents WHERE id = ?")
         .bind(doc_id)
         .fetch_optional(&mut *transaction)
@@ -123,6 +229,7 @@ pub async fn set_document_category_inner(
     }
 
     if assigned {
+        // `INSERT OR IGNORE` hace que reasignar una categoría ya presente sea idempotente.
         sqlx::query(
             "INSERT OR IGNORE INTO document_categories (doc_id, category_id) VALUES (?, ?)",
         )
@@ -144,12 +251,44 @@ pub async fn set_document_category_inner(
     transaction.commit().await.map_err(|e| e.to_string())
 }
 
+/// Elimina todas las categorías asignadas a un documento.
+///
+/// # Parámetros
+///
+/// - `doc_id`: identificador del documento.
+///
+/// # Retorno
+///
+/// `Ok(())` cuando se limpian todas las relaciones y se actualiza la columna
+/// heredada.
+///
+/// # Errores
+///
+/// Propaga los errores de acceso al pool o de `clear_document_categories_inner`.
 #[tauri::command]
 pub async fn clear_document_categories(doc_id: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     clear_document_categories_inner(pool, &doc_id).await
 }
 
+/// Implementación transaccional de `clear_document_categories` parametrizada
+/// por pool.
+///
+/// Comprueba que el documento exista, elimina todas sus filas de
+/// `document_categories` y sincroniza `documents.category_id` a `NULL`.
+///
+/// # Parámetros
+///
+/// - `pool`: pool SQLite sobre el que ejecutar la transacción.
+/// - `doc_id`: identificador del documento.
+///
+/// # Retorno
+///
+/// `Ok(())` al confirmar la transacción.
+///
+/// # Errores
+///
+/// Devuelve error si el documento no existe o falla alguna sentencia SQL.
 pub async fn clear_document_categories_inner(
     pool: &sqlx::SqlitePool,
     doc_id: &str,
@@ -172,6 +311,26 @@ pub async fn clear_document_categories_inner(
     transaction.commit().await.map_err(|e| e.to_string())
 }
 
+/// Sincroniza la columna heredada `documents.category_id` con la primera
+/// categoría asociada en `document_categories` (según `rowid`).
+///
+/// # Parámetros
+///
+/// - `transaction`: transacción SQLite activa.
+/// - `doc_id`: identificador del documento a sincronizar.
+///
+/// # Retorno
+///
+/// `Ok(())` tras actualizar la fila del documento.
+///
+/// # Errores
+///
+/// Propaga errores SQL como `String`.
+///
+/// # Casos límite
+///
+/// - Si el documento ya no tiene categorías en `document_categories`, la
+///   subconsulta devuelve `NULL` y limpia `documents.category_id`.
 async fn sync_legacy_category(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     doc_id: &str,

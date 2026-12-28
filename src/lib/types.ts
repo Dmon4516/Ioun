@@ -1,24 +1,56 @@
-/* Tipos compartidos de Ioun */
+/**
+ * Tipos e interfaces de dominio compartidos entre stores, componentes y la
+ * capa IPC de Ioun. Reflejan los modelos serializados desde el backend Rust.
+ */
 
+/** Modo de tema de la interfaz (`system` sigue la preferencia del sistema operativo). */
 export type ThemeMode = "light" | "dark" | "system";
+
+/** Estilo visual de las superficies flotantes y barras de la aplicación. */
 export type SurfaceStyle = "frosted" | "opaque";
+
+/** Estrategia de presentación de rutas de archivo en la interfaz. */
 export type PathDisplay = "show" | "hide" | "expand";
+
+/** Modo de ajuste inicial/automático de las páginas dentro del visor. */
 export type FitMode = "spread" | "page" | "fill";
+
+/** Visibilidad de las barras de desplazamiento personalizadas. */
 export type ScrollbarMode = "auto" | "always";
+
+/** Visibilidad de la barra inferior del visor. */
 export type BottomBarMode = "auto" | "always";
+
+/** Política de visibilidad de la barra de título principal. */
 export type TitlebarVisibility = "always" | "never" | "auto" | "fullscreen";
+
+/** Cuándo mostrar el indicador flotante de página. */
 export type PageIndicatorMode = "always" | "change" | "never";
+
+/** Formato textual del indicador de página (`page` incluye etiqueta o `number` solo el número). */
 export type PageIndicatorFormat = "page" | "number";
+
+/** Criterio de ordenación de elementos dentro de la biblioteca. */
 export type LibrarySort = "manual" | "name" | "type" | "newest" | "oldest";
+
+/** Formato lógico de documento soportado por el modelo de datos. */
 export type DocumentKind = "pdf" | "markdown" | "typst" | "epub";
+
+/** Estado del ciclo de vida en memoria de una pestaña abierta. */
 export type TabStatus = "active" | "idle" | "hibernated" | "restoring";
+
+/** Identificador de los paneles laterales disponibles en el inspector. */
 export type PanelName = "info" | "outline" | "thumbs";
 
+/** Preferencias de visualización específicas de un documento que sobrescriben los valores globales. */
 export interface DocumentView {
+  /** Número de páginas por fila para este documento si difiere del ajuste global. */
   pagesPerRow?: 1 | 2 | 3 | 4;
+  /** Activa o desactiva el scroll continuo solo para este documento. */
   continuousScroll?: boolean;
 }
 
+/** Registro persistido de un documento conocido por la biblioteca o el historial reciente. */
 export interface DocumentRecord {
   id: string;
   path: string;
@@ -39,6 +71,7 @@ export interface DocumentRecord {
   position: number;
 }
 
+/** Carpeta de la biblioteca, ya sea virtual (`temp`) o sincronizada con disco (`synced`). */
 export interface FolderRecord {
   id: string;
   parentId: string | null;
@@ -50,6 +83,7 @@ export interface FolderRecord {
   createdAt: number;
 }
 
+/** Instantánea inicial o completa de la estructura jerárquica de la biblioteca. */
 export interface LibrarySnapshot {
   folders: FolderRecord[];
   rootDocIds: string[];
@@ -63,6 +97,7 @@ export interface FolderChildren {
   folders: FolderRecord[];
 }
 
+/** Marcador de usuario asociado a una página concreta de un documento. */
 export interface Bookmark {
   id: string;
   docId: string;
@@ -71,6 +106,7 @@ export interface Bookmark {
   createdAt: number;
 }
 
+/** Comentario o nota asociada a un documento completo (`page: null`) o a una página específica. */
 export interface Comment {
   id: string;
   docId: string;
@@ -79,6 +115,7 @@ export interface Comment {
   createdAt: number;
 }
 
+/** Categoría o etiqueta de usuario con color y orden personalizables. */
 export interface Category {
   id: string;
   name: string;
@@ -86,6 +123,7 @@ export interface Category {
   position: number;
 }
 
+/** Estado transitorio de una pestaña abierta en el frontend. */
 export interface Tab {
   id: string;
   docId: string;
@@ -93,9 +131,11 @@ export interface Tab {
   zoom: number;
   status: TabStatus;
   lastActive: number;
+  /** Token incremental usado para descartar restauraciones asíncronas obsoletas. */
   _restoreToken: number;
 }
 
+/** Personalizaciones opcionales de color para un tema (`light` o `dark`). */
 export interface ColorOverrides {
   accentColor?: string;
   activeBgColor?: string;
@@ -113,6 +153,7 @@ export interface ColorOverrides {
   selectionColor?: string;
 }
 
+/** Configuración persistida completa de la aplicación. */
 export interface Settings {
   settingsVersion: number;
   ramLimitMB: number;
@@ -160,6 +201,7 @@ export interface Settings {
   colors: { light: ColorOverrides; dark: ColorOverrides };
 }
 
+/** Elemento recuperable almacenado en la papelera interna de la biblioteca. */
 export interface TrashItem {
   id: string;
   kind: string;
@@ -167,11 +209,13 @@ export interface TrashItem {
   createdAt: number;
 }
 
+/** Resumen devuelto tras importar una biblioteca desde JSON o archivo. */
 export interface ImportSummary {
   inserted: number;
   skipped: number;
 }
 
+/** Definición descriptiva de un token de color configurable en el panel de ajustes. */
 export interface ColorDef {
   key: keyof ColorOverrides;
   label: string;

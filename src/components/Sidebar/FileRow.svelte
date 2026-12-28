@@ -1,4 +1,13 @@
 <script lang="ts">
+  /**
+   * Fila interactiva que representa un documento dentro del árbol de la barra lateral.
+   *
+   * Muestra el icono, el indicador de estado de la pestaña (activa, inactiva, hibernada
+   * o restaurándose), el punto de la primera categoría válida, el título con efecto
+   * marquee opcional al truncarse y acciones rápidas contextuales. Gestiona además el
+   * arrastre y soltado en orden manual, el menú contextual completo, el selector flotante
+   * de categorías y el estado skeleton cuando el registro aún no está cargado en memoria.
+   */
   import { documents } from "$lib/stores/documents.svelte";
   import {
     tabs,
@@ -29,6 +38,7 @@
   let marqueeDistance = $state(0);
   let marqueeDuration = $state(12);
 
+  // Estado derivado del documento, su pestaña asociada y la primera categoría vigente.
   const doc = $derived(documents.items.get(docId) ?? null);
   const tab = $derived(getTabByDocId(docId));
   const isActive = $derived(tab?.id === tabs.activeId);
@@ -38,12 +48,14 @@
       .find((candidate) => candidate !== undefined) ?? null,
   );
 
+  // Recalcula el desplazamiento del marquee cuando cambia el título o la preferencia del usuario.
   $effect(() => {
     void doc?.title;
     void settings.marqueeTitle;
     marqueeActive = false;
     marqueeDistance = 0;
     if (!settings.marqueeTitle || !titleEl || !titleTextEl) return;
+    // Espera al siguiente frame para medir los anchos reales tras el renderizado.
     requestAnimationFrame(() => {
       if (!titleEl || !titleTextEl) return;
       const marquee = computeMarquee(titleTextEl, titleEl);
@@ -54,6 +66,8 @@
     });
   });
 
+  // Observa cambios de tamaño en el contenedor del título para recalcular el marquee
+  // al redimensionar la barra lateral o el viewport.
   $effect(() => {
     if (!titleEl || !titleTextEl) return;
     return observeMarquee(titleEl, () => {
@@ -69,6 +83,7 @@
     });
   });
 
+  // Indicadores visuales de arrastre y soltado respecto a esta fila.
   const isDragging = $derived(dnd.active && dnd.kind === "doc" && dnd.id === docId);
   const isDropBefore = $derived(
     dnd.active && dnd.targetId === docId && dnd.targetKind === "doc" && dnd.targetPosition === "before",
@@ -77,12 +92,27 @@
     dnd.active && dnd.targetId === docId && dnd.targetKind === "doc" && dnd.targetPosition === "after",
   );
 
+  /**
+   * Activa la pestaña existente del documento o la abre si aún no estaba abierta.
+   *
+   * Casos contemplados / límite:
+   * - No hace nada si el documento no está disponible en `documents.items`.
+   */
   function handleClick() {
     if (!doc) return;
     if (tab) setActiveTab(tab.id);
     else openDocument(doc.id);
   }
 
+  /**
+   * Inicia el arrastre del documento cuando la ordenación está en modo manual.
+   *
+   * @param e Evento `dragstart` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Previene el arrastre si `settings.librarySort !== "manual"`.
+   * - Aborta si `e.dataTransfer` no está presente.
+   */
   function onDragStart(e: DragEvent) {
     if (settings.librarySort !== "manual") {
       e.preventDefault();
@@ -93,9 +123,23 @@
     e.dataTransfer.setData("text/plain", docId);
     startDrag("doc", docId);
   }
+
+  /**
+   * Finaliza el estado global de arrastre.
+   */
   function onDragEnd() {
     endDrag();
   }
+
+  /**
+   * Calcula si el elemento arrastrado debe insertarse antes o después de esta fila.
+   *
+   * @param e Evento `dragover` o `dragenter` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Ignora el evento si no hay arrastre activo o si se arrastra el mismo documento.
+   * - Usa el punto medio vertical (`rect.height / 2`) como umbral entre `"before"` y `"after"`.
+   */
   function onDragOver(e: DragEvent) {
     if (!dnd.active || (dnd.kind === "doc" && dnd.id === docId)) return;
     e.preventDefault();
@@ -106,10 +150,30 @@
     const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
     setDropTarget(docId, "doc", pos);
   }
+
+  /**
+   * Limpia el destino de soltado al abandonar externamente la fila.
+   *
+   * @param e Evento `dragleave` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Ignora salidas hacia nodos descendientes de la misma fila.
+   */
   function onDragLeave(e: DragEvent) {
     if ((e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return;
     clearDropTarget();
   }
+
+  /**
+   * Aplica el movimiento del elemento soltado y recarga la biblioteca si procede.
+   *
+   * @param e Evento `drop` nativo del DOM.
+   * @returns Promesa resuelta al terminar el movimiento y la recarga opcional.
+   *
+   * Casos contemplados / límite:
+   * - Detiene la propagación para impedir que el árbol raíz procese un drop duplicado.
+   * - Si `performDrop()` devuelve `false`, notifica al usuario sin recargar.
+   */
   async function onDrop(e: DragEvent) {
     e.preventDefault();
     e.stopPropagation();
@@ -118,6 +182,15 @@
     else showToast("No se pudo mover el documento.");
   }
 
+  /**
+   * Retira el documento de la vista de archivos de la biblioteca sin borrar sus datos en Ioun.
+   *
+   * @returns Promesa resuelta una vez actualizado el backend, el store y el árbol.
+   *
+   * Casos contemplados / límite:
+   * - Aborta si `doc` no existe en memoria.
+   * - Marca `inLibrary: false` tras confirmar el IPC y recarga la biblioteca; ante error notifica.
+   */
   async function removeFromLibrary() {
     if (!doc) return;
     try {
@@ -133,6 +206,16 @@
     }
   }
 
+  /**
+   * Elimina permanentemente los datos almacenados por la app para este documento.
+   *
+   * @returns Promesa resuelta tras borrar el registro, recargar la biblioteca y cerrar su pestaña.
+   *
+   * Casos contemplados / límite:
+   * - Aborta si `doc` no está cargado en memoria.
+   * - Cierra la pestaña asociada solo si existe y después de refrescar la biblioteca.
+   * - Ante fallo en el backend, conserva el estado local y muestra un aviso de error.
+   */
   async function deleteDocumentData() {
     if (!doc) return;
     try {
@@ -146,6 +229,20 @@
     }
   }
 
+  /**
+   * Construye y abre el menú contextual adaptado al estado actual del documento y su pestaña.
+   *
+   * @param e Evento `contextmenu` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Aborta si el documento no existe en memoria.
+   * - Incluye `"Restaurar pestaña"` si está hibernada, o `"Hibernar pestaña"` si está abierta y no es la activa.
+   * - Incluye `"Asignar categoría…"` solo si las categorías están habilitadas y el documento está en la biblioteca;
+   *   retarda 10 ms la apertura del `CategoryPicker` para evitar que el clic del menú dispare `clickOutside`.
+   * - Muestra `"Quitar de archivos"` solo cuando el documento pertenece a la biblioteca y
+   *   `"Cerrar pestaña"` únicamente si hay una pestaña abierta.
+   * - La eliminación de datos solicita confirmación previa mediante `confirmDialog`.
+   */
   function openContextMenu(e: MouseEvent) {
     if (!doc) return;
     e.preventDefault();
@@ -179,6 +276,7 @@
       items.push({
         label: "Asignar categoría…",
         action: () => {
+          // Pequeño diferido para que el cierre del menú contextual no interfiera con `clickOutside`.
           window.setTimeout(() => {
             pickerPos = { x: e.clientX, y: e.clientY };
           }, 10);

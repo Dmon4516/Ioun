@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * @module BookmarksSection
+   * Sección colapsable del inspector que lista, añade y elimina marcadores de
+   * página persistidos para el documento indicado.
+   *
+   * Coordina recargas asíncronas con un contador de generación para descartar
+   * respuestas obsoletas al cambiar rápido de documento.
+   */
   import type { Bookmark } from "$lib/types";
   import { listBookmarks, addBookmark, deleteBookmark } from "$lib/tauri/commands";
   import { getActiveTab } from "$lib/stores/tabs.svelte";
@@ -20,7 +28,21 @@
 
   let refreshGeneration = 0;
 
+  /**
+   * Solicita al backend la lista actualizada de marcadores para un documento.
+   *
+   * @param id Identificador único del documento cuyos marcadores se consultan.
+   * @returns Promesa que se resuelve cuando termina la carga y se actualiza el estado local.
+   *
+   * Casos contemplados:
+   * - Respuestas fuera de orden: incrementa `refreshGeneration` e ignora resultados
+   *   o errores si otra petición más reciente ya comenzó.
+   * - Fallo IPC: registra el error en consola, vacía la lista para no mostrar datos
+   *   de un documento previo y desactiva el indicador de carga solo si la petición
+   *   sigue vigente.
+   */
   async function refresh(id: string) {
+    // Token monotónico para invalidar respuestas rezagadas tras cambios rápidos de docId.
     const token = ++refreshGeneration;
     loading = true;
     try {
@@ -36,6 +58,7 @@
     }
   }
 
+  // Recarga los marcadores cada vez que cambia el documento mostrado en el inspector.
   $effect(() => {
     const id = docId;
     items = [];
@@ -43,6 +66,17 @@
     void refresh(id);
   });
 
+  /**
+   * Valida la página introducida manualmente y guarda un nuevo marcador sin nombre.
+   *
+   * @returns Promesa que concluye tras persistir y recargar la lista (o al salir por validación).
+   *
+   * Casos límite:
+   * - Cadena vacía, texto no numérico, `NaN`, `Infinity` o valor menor que 1: aborta en silencio.
+   * - Número decimal válido >= 1: se redondea al entero más cercano con `Math.round`.
+   * - Error de persistencia: registra el fallo y muestra un toast al usuario sin perder el borrador.
+   * - Siempre libera `busy` en `finally` para rehabilitar los controles.
+   */
   async function save() {
     const pageRaw = draftPage.trim();
     const page = Number(pageRaw);
@@ -50,6 +84,7 @@
     busy = true;
     try {
       await addBookmark(docId, Math.round(page), "");
+      // Solo limpia y cierra el formulario si el guardado en backend tuvo éxito.
       draftPage = "";
       addOpen = false;
       await refresh(docId);
@@ -61,6 +96,15 @@
     }
   }
 
+  /**
+   * Crea un marcador apuntando a la página visible de la pestaña activa.
+   *
+   * @returns Promesa que finaliza tras guardar el marcador y refrescar la sección.
+   *
+   * Casos contemplados:
+   * - Sin pestaña activa (`activeTab` nulo o indefinido): usa la página 1 como respaldo.
+   * - Error IPC: notifica mediante toast y deja intactos los marcadores actuales.
+   */
   async function addCurrent() {
     const page = activeTab?.page ?? 1;
     busy = true;
@@ -75,6 +119,15 @@
     }
   }
 
+  /**
+   * Elimina un marcador existente por su identificador y sincroniza la lista.
+   *
+   * @param id Identificador único del marcador a borrar.
+   * @returns Promesa que finaliza tras intentar el borrado y recargar los marcadores.
+   *
+   * Casos contemplados:
+   * - Error al eliminar: se registra en consola sin interrumpir la sesión del usuario.
+   */
   async function remove(id: string) {
     try {
       await deleteBookmark(id);
@@ -84,10 +137,24 @@
     }
   }
 
+  /**
+   * Solicita al visor desplazarse de forma suave hasta la página del marcador.
+   *
+   * @param page Número de página destino (base 1).
+   */
   function goTo(page: number) {
     requestScrollToPage(page, true);
   }
 
+  /**
+   * Genera un título de sección de respaldo cuando un marcador no tiene nombre propio.
+   *
+   * @param page Número de página del marcador (base 1).
+   * @returns Etiqueta de sección calculada agrupando páginas en bloques de 5.
+   *
+   * Casos límite:
+   * - Agrupa páginas 1–5 en la sección 1, 6–10 en la sección 2, etc., mediante `Math.ceil`.
+   */
   function placeholder(page: number): string {
     return sectionTitle(Math.ceil(page / 5));
   }

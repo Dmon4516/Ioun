@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * Barra de título flotante (píldora superior izquierda) del shell de Ioun.
+   *
+   * Muestra el título y la ruta resumida del documento activo (o `"Ioun"` cuando no hay
+   * pestaña activa), gestiona el desplazamiento horizontal tipo marquesina para títulos
+   * largos, actúa como región de arrastre nativa de Tauri (`data-tauri-drag-region="deep"`)
+   * y ofrece el botón de acceso rápido al panel de información del documento.
+   */
   import { getActiveTab } from "$lib/stores/tabs.svelte";
   import { documents } from "$lib/stores/documents.svelte";
   import { settings } from "$lib/stores/settings.svelte";
@@ -22,16 +30,34 @@
   let marqueeDuration = $state(12);
   let marqueeActive = $state(false);
 
+  /**
+   * Recalcula si el título del documento desborda su contenedor para activar o
+   * desactivar la animación de marquesina horizontal.
+   *
+   * @returns Nada (`void`). Actualiza el estado reactivo `marqueeActive`,
+   *   `marqueeDistance` y `marqueeDuration`.
+   *
+   * Casos contemplados:
+   * - Reinicia la marquesina antes de medir para evitar conservar valores de un título previo.
+   * - Si `settings.marqueeTitle` está desactivado o faltan referencias DOM (`titleEl`/`textEl`),
+   *   sale sin programar `requestAnimationFrame`.
+   * - Difiere la medición al siguiente fotograma para garantizar que el layout ya refleja
+   *   el texto actual; vuelve a comprobar las referencias por si el componente se desmontó.
+   * - Si `computeMarquee` devuelve `null` (el texto cabe en el contenedor), deja la animación inactiva.
+   */
   function updateMarquee() {
     marqueeActive = false;
     marqueeDistance = 0;
+    // Guardia temprana: no medir si la marquesina está deshabilitada o el DOM aún no está montado.
     if (!settings.marqueeTitle) return;
     if (!titleEl || !textEl) return;
 
-    // Defer a siguiente frame para que el DOM esté medido
+    // Defer a siguiente frame para que el DOM esté medido con el contenido actualizado.
     requestAnimationFrame(() => {
+      // Revalida referencias tras el salto de frame por si cambió el ciclo de vida.
       if (!titleEl || !textEl) return;
       const cfg = computeMarquee(textEl, titleEl);
+      // Sin desbordamiento medido no se activa la animación CSS.
       if (!cfg) return;
       marqueeDistance = cfg.distance;
       marqueeDuration = cfg.duration;
@@ -39,14 +65,24 @@
     });
   }
 
+  // Efecto reactivo: recalcula la marquesina cada vez que cambia el título, la ruta o la preferencia.
   $effect(() => {
-    // Re-ejecuta cuando cambia el título o la ruta
+    // Lecturas explícitas para registrar dependencias reactivas aunque `updateMarquee` retorne pronto.
     void title;
     void path;
     void settings.marqueeTitle;
     updateMarquee();
   });
 
+  /**
+   * Alterna la visibilidad del panel lateral de información (`ui.inspector === "info"`).
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si el inspector ya está en modo `"info"`, lo cierra (`null`).
+   * - Si está cerrado o en otra pestaña (`outline`/`thumbs`), lo cambia a `"info"`.
+   */
   function toggleInfo() {
     ui.inspector = ui.inspector === "info" ? null : "info";
   }

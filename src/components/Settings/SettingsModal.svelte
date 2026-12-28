@@ -1,4 +1,10 @@
 <script lang="ts">
+  /**
+   * @module SettingsModal
+   * Diálogo modal principal de configuración que compone las secciones de layout,
+   * tema, categorías y ajustes avanzados, aplicando trampa de foco y barra de
+   * desplazamiento personalizada mientras está abierto.
+   */
   import { ui } from "$lib/stores/ui.svelte";
   import ThemeSection from "./ThemeSection.svelte";
   import LayoutSection from "./LayoutSection.svelte";
@@ -8,14 +14,30 @@
   import { scrollbar, focusTrap } from "$lib/actions";
   import { settings } from "$lib/stores/settings.svelte";
 
+  /**
+   * Cierra el modal de configuración actualizando el estado global de UI.
+   */
   function close() {
     ui.settingsOpen = false;
   }
 
+  /**
+   * Cierra el modal solo cuando el clic ocurre directamente sobre el fondo semitransparente.
+   *
+   * @param e Evento de ratón capturado en el contenedor `.overlay`.
+   *
+   * Casos contemplados:
+   * - Clics dentro de `.modal` (`e.target !== e.currentTarget`): se ignoran para no cerrar accidentalmente.
+   */
   function onOverlayClick(e: MouseEvent) {
     if (e.target === e.currentTarget) close();
   }
 
+  /**
+   * Permite cerrar el modal pulsando la tecla `Escape` desde cualquier punto del diálogo.
+   *
+   * @param e Evento de teclado recibido por el overlay.
+   */
   function onOverlayKeydown(e: KeyboardEvent): void {
     if (e.key === "Escape") close();
   }

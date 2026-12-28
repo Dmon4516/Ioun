@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * Barra de herramientas flotante principal del visor de documentos.
+   *
+   * Centraliza el acceso a búsqueda, barra lateral de documentos, navegación de página y
+   * desplazamiento, control numérico de zoom, menú de modo de ajuste (pulsación corta o
+   * larga), panel inspector, modo lectura y configuración. Se adapta tanto a disposición
+   * horizontal inferior como vertical lateral en pantallas estrechas (`<= 920px`).
+   */
   import { clickOutside } from "$lib/actions";
   import { settings, updateSettings } from "$lib/stores/settings.svelte";
   import { ui } from "$lib/stores/ui.svelte";
@@ -29,7 +37,8 @@
   let pageInputEl: HTMLInputElement | null = $state(null);
   let zoomInputEl: HTMLInputElement | null = $state(null);
 
-  // Reflejar el valor del store en el input cuando cambie externamente
+  // Efecto reactivo: sincroniza el campo de página cuando cambia externamente,
+  // respetando la edición activa del usuario si el input tiene el foco.
   $effect(() => {
     const p = activeTab?.page ?? 1;
     if (pageInputEl && document.activeElement !== pageInputEl) {
@@ -37,6 +46,8 @@
     }
   });
 
+  // Efecto reactivo: sincroniza el campo de zoom cuando cambia externamente,
+  // sin sobrescribir lo que el usuario está tecleando mientras el input está enfocado.
   $effect(() => {
     const z = Math.round(activeTab?.zoom ?? 100);
     if (zoomInputEl && document.activeElement !== zoomInputEl) {
@@ -45,40 +56,102 @@
   });
 
   // ── Navegación ────────────────────────────────────────────────────
+
+  /**
+   * Navega a la página indicada del documento activo alineándola al borde superior.
+   *
+   * @param p Número de página solicitado (se redondea y acota al rango válido).
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si no hay pestaña o documento activo, no realiza ninguna acción.
+   * - Cuando `doc.pages <= 0` (conteo aún desconocido), no impone cota superior.
+   * - Si `Math.round(p)` produce `0` o `NaN`, retrocede a la página `1`.
+   */
   function goToPage(p: number) {
     if (!activeTab || !doc) return;
+    // Sin total de páginas conocido se deja abierto el límite superior.
     const upper = doc.pages > 0 ? doc.pages : Number.POSITIVE_INFINITY;
     const target = clamp(Math.round(p) || 1, 1, upper);
     updateTabPage(activeTab.id, target, activeTab.zoom);
     requestScrollToPage(target, true, "top");
   }
 
-  // Paso de pantalla por clic: los botones arriba/abajo acompañan a la
-  // navegación del visor; el desplazamiento fino queda en las flechas del
-  // teclado (Shift+flecha para el paso de pantalla).
+  /**
+   * Desplaza verticalmente el visor un paso de pantalla en la dirección indicada.
+   *
+   * Los botones arriba/abajo acompañan a la navegación del visor; el desplazamiento fino
+   * queda reservado a las flechas del teclado (`Shift+flecha` para paso de pantalla).
+   *
+   * @param direction Sentido del desplazamiento: `1` hacia abajo, `-1` hacia arriba.
+   * @returns Nada (`void`).
+   */
   function scrollStep(direction: 1 | -1) {
     scrollViewerBy(direction, SCROLL_STEP_PAGE.fraction, SCROLL_STEP_PAGE.minPx);
   }
 
+  /**
+   * Confirma el valor introducido manualmente en el campo de página y pierde el foco.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si el texto no está vacío y representa un número finito, navega con `goToPage`.
+   * - Si la entrada es inválida o vacía y hay pestaña activa, restaura el formato `página / total`.
+   * - Si falta la referencia `pageInputEl`, retorna sin efectos.
+   */
   function commitPageInput() {
     if (!pageInputEl) return;
     const raw = pageInputEl.value.trim();
     const n = Number(raw);
     if (raw !== "" && Number.isFinite(n)) goToPage(n);
     else if (activeTab) pageInputEl.value = `${activeTab.page} / ${doc?.pages ?? 0}`;
+    // Desenfoca siempre para que los efectos reactivos vuelvan a sincronizar el formato completo.
     pageInputEl.blur();
   }
 
   // ── Zoom ──────────────────────────────────────────────────────────
+
+  /**
+   * Aplica un factor multiplicativo al zoom de la pestaña activa manteniendo el centro visual.
+   *
+   * @param factor Multiplicador de zoom (p. ej. `1.15` para ampliar o `1 / 1.15` para reducir).
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si no hay pestaña activa, no hace nada.
+   * - Acota el resultado entre `MIN_ZOOM` y `MAX_ZOOM`.
+   */
   function zoomBy(factor: number) {
     if (!activeTab) return;
     const next = clamp(activeTab.zoom * factor, MIN_ZOOM, MAX_ZOOM);
     commandZoomToCenter(next);
   }
 
+  /**
+   * Reduce el nivel de zoom en un paso proporcional estándar (`1 / 1.15`).
+   *
+   * @returns Nada (`void`).
+   */
   function zoomOut() { zoomBy(1 / 1.15); }
+
+  /**
+   * Incrementa el nivel de zoom en un paso proporcional estándar (`1.15`).
+   *
+   * @returns Nada (`void`).
+   */
   function zoomIn() { zoomBy(1.15); }
 
+  /**
+   * Confirma el porcentaje escrito manualmente en el campo de zoom y pierde el foco.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Sin `zoomInputEl` o sin pestaña activa, retorna de inmediato.
+   * - Con un número finito no vacío, acota entre `MIN_ZOOM` y `MAX_ZOOM` y aplica `commandZoomToCenter`.
+   * - Con entrada vacía o no numérica, revierte el campo al zoom redondeado actual.
+   */
   function commitZoomInput() {
     if (!zoomInputEl || !activeTab) return;
     const raw = zoomInputEl.value.trim();
@@ -102,6 +175,16 @@
   let holdTriggered = false;
   let suppressFitClick = false;
 
+  /**
+   * Inicia el temporizador de pulsación larga (400 ms) sobre el botón de ajuste para abrir su menú.
+   *
+   * @param event Evento de puntero descendente sobre el botón.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Solo responde al botón principal del puntero (`event.button === 0`).
+   * - Reinicia las banderas de pulsación larga y cualquier temporizador previo antes de programar uno nuevo.
+   */
   function onFitPointerDown(event: PointerEvent): void {
     if (event.button !== 0) return;
     holdTriggered = false;
@@ -113,6 +196,17 @@
     }, 400);
   }
 
+  /**
+   * Finaliza el seguimiento de pulsación en el botón de ajuste y suprime el `click` posterior
+   * cuando la interacción ya abrió el menú por pulsación larga.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Cancela siempre `holdTimer` para evitar aperturas tardías.
+   * - Activa `suppressFitClick` durante el tick actual (`setTimeout(..., 0)`) para ignorar
+   *   el evento `click` sintético emitido inmediatamente después de `pointerup`.
+   */
   function onFitPointerUp(): void {
     clearTimeout(holdTimer);
     if (holdTriggered) {
@@ -124,21 +218,51 @@
     }
   }
 
+  /**
+   * Cancela el temporizador de pulsación larga si el puntero abandona o se cancela antes de dispararse.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si el menú ya fue disparado (`holdTriggered === true`), no interfiere con el estado posterior.
+   */
   function onFitPointerLeave(): void {
     if (!holdTriggered) clearTimeout(holdTimer);
   }
 
+  /**
+   * Ejecuta el ajuste rápido a página completa ante una pulsación corta del botón.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si `suppressFitClick` está activo (acabamos de abrir el menú con pulsación larga), ignora el clic.
+   */
   function onFitClick(): void {
     if (suppressFitClick) return;
     setFitMode("page");
   }
 
+  /**
+   * Abre el menú contextual de modos de ajuste y lo posiciona dentro de los límites de la ventana.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si falta la referencia `fitBtnEl`, sale sin abrir el menú.
+   * - Difiere el cálculo de coordenadas un `requestAnimationFrame` para medir el ancho y alto
+   *   reales de `fitMenuEl` una vez montado en el DOM.
+   * - Distingue entre barra vertical (en pantallas estrechas, menú a la derecha) y horizontal
+   *   (menú centrado encima del botón), aplicando `clamp` con margen mínimo de `8px`.
+   * - Enfoca el primer botón del menú para facilitar la navegación por teclado.
+   */
   function openFitMenu() {
     if (!fitBtnEl) return;
     const r = fitBtnEl.getBoundingClientRect();
-    // Se calcula en el siguiente frame para tener el ancho real
+    // Se calcula en el siguiente frame para tener el ancho y alto reales del menú montado.
     fitMenuOpen = true;
     requestAnimationFrame(() => {
+      // Guardia por si el menú se cerró antes del siguiente fotograma.
       if (!fitMenuEl) return;
       const mr = fitMenuEl.getBoundingClientRect();
       const toolbar = document.getElementById("floatingToolbar");
@@ -146,10 +270,12 @@
       const maxX = Math.max(8, window.innerWidth - mr.width - 8);
       const maxY = Math.max(8, window.innerHeight - mr.height - 8);
       if (isVertical && toolbar) {
+        // Barra lateral vertical: despliega el menú a la derecha centrado verticalmente respecto al botón.
         const tr = toolbar.getBoundingClientRect();
         fitMenuX = clamp(tr.right + 10, 8, maxX);
         fitMenuY = clamp(r.top + r.height / 2 - mr.height / 2, 8, maxY);
       } else {
+        // Barra horizontal inferior: despliega el menú centrado por encima del botón.
         fitMenuX = clamp(r.left + r.width / 2 - mr.width / 2, 8, maxX);
         fitMenuY = clamp(r.top - mr.height - 8, 8, maxY);
       }
@@ -157,6 +283,18 @@
     });
   }
 
+  /**
+   * Actualiza la preferencia de modo de ajuste del visor y reencuadra el documento activo.
+   *
+   * @param mode Nuevo modo de ajuste: `"spread"` (ancho), `"page"` (página completa) o `"fill"` (rellenar).
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si el zoom ya está prácticamente al `100%` (tolerancia `< 0.01`), usa
+   *   `commandFitPreserveCenter` para recalcular el encuadre sin alterar la escala lógica.
+   * - En caso contrario, restablece el zoom al `100%` centrado en el punto actual.
+   * - Cierra siempre el menú desplegable tras aplicar el cambio.
+   */
   function setFitMode(mode: "spread" | "page" | "fill"): void {
     const currentZoom = activeTab?.zoom;
     updateSettings("fitMode", mode);
@@ -168,19 +306,49 @@
   }
 
   // ── Botones de estado ─────────────────────────────────────────────
+
+  /**
+   * Alterna la visibilidad de la barra lateral de documentos.
+   *
+   * @returns Nada (`void`).
+   */
   function toggleSidebar() {
     ui.showSidebar = !ui.showSidebar;
   }
+
+  /**
+   * Abre el panel inspector con la vista por defecto o lo cierra si ya estaba visible.
+   *
+   * @returns Nada (`void`).
+   */
   function togglePanel() {
     ui.inspector = ui.inspector ? null : settings.defaultPanel;
   }
+
+  /**
+   * Alterna el modo lectura y oculta automáticamente el inspector al activarlo.
+   *
+   * @returns Nada (`void`).
+   */
   function toggleReading() {
     ui.reading = !ui.reading;
     if (ui.reading) ui.inspector = null;
   }
+
+  /**
+   * Abre el modal de configuración de la aplicación.
+   *
+   * @returns Nada (`void`).
+   */
   function openSettings() {
     ui.settingsOpen = true;
   }
+
+  /**
+   * Abre el popup de búsqueda y paleta de comandos.
+   *
+   * @returns Nada (`void`).
+   */
   function openSearch() {
     ui.searchOpen = true;
   }

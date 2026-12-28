@@ -1,13 +1,29 @@
 <script lang="ts">
+  /**
+   * Superposición flotante que muestra temporalmente el porcentaje de zoom actual.
+   *
+   * Permanece oculta en reposo y aparece durante 900 ms cada vez que el zoom
+   * de la pestaña activa varía en al menos `0.5` puntos porcentuales respecto
+   * al último valor mostrado, evitando parpadeos por redondeos mínimos.
+   */
   import { getActiveTab } from "$lib/stores/tabs.svelte";
 
+  /** Pestaña activa actual. */
   const activeTab = $derived(getActiveTab());
+  /** Nivel de zoom porcentual de la pestaña activa (`100` por defecto). */
   const zoom = $derived(activeTab?.zoom ?? 100);
 
+  /** Indica si la etiqueta de zoom se muestra en pantalla. */
   let visible = $state(false);
+  /** Último zoom notificado, usado como umbral para ignorar variaciones menores a `0.5`. */
   let lastZoom = 100;
+  /** Temporizador que oculta la superposición tras un periodo de inactividad. */
   let timer = 0;
 
+  // Detecta cambios significativos de zoom y reinicia el temporizador de ocultación.
+  // Casos límite: ignora deltas `< 0.5` para evitar mostrar el overlay al montar
+  // o por fluctuaciones de coma flotante; si hay cambios rápidos sucesivos,
+  // reprograma la ocultación a 900 ms desde el último cambio.
   $effect(() => {
     const z = zoom;
     if (Math.abs(z - lastZoom) < 0.5) return;
@@ -19,6 +35,7 @@
     }, 900);
   });
 
+  // Cancela el temporizador pendiente si el componente se desmonta.
   $effect(() => () => clearTimeout(timer));
 </script>
 

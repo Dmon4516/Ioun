@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * @module LayoutSection
+   * Sección principal del modal de configuración para controlar la vista del
+   * documento activo (páginas por vista y scroll continuo, con overrides por
+   * documento) y las preferencias globales de presentación y comportamiento de la
+   * interfaz (rutas, barra de título, indicadores de página, zoom común, estilo de
+   * superficies y barras).
+   */
   import { settings, updateSettings } from "$lib/stores/settings.svelte";
   import type { DocumentView, Settings } from "$lib/types";
   import { documents, updateDocView, clearDocView } from "$lib/stores/documents.svelte";
@@ -12,19 +20,36 @@
 
   const pageCounts = [1, 2, 3, 4] as const;
 
+  /** Subconjunto de claves de `Settings` cuyo valor es estrictamente booleano. */
   type BooleanSetting = {
     [K in keyof Settings]: Settings[K] extends boolean ? K : never;
   }[keyof Settings];
 
+  /**
+   * Invierte el valor de un ajuste booleano global y lo persiste mediante `updateSettings`.
+   *
+   * @param key Clave booleana de `Settings` que se desea alternar.
+   */
   function toggleBool(key: BooleanSetting): void {
     updateSettings(key, !settings[key]);
   }
 
+  // Documento correspondiente a la pestaña actualmente enfocada, o `null` si no hay ninguno.
   const activeDoc = $derived.by(() => {
     const tab = getActiveTab();
     return tab ? documents.items.get(tab.docId) ?? null : null;
   });
 
+  /**
+   * Guarda una preferencia de vista específica para el documento activo.
+   *
+   * @param patch Cambios parciales de vista (`pagesPerRow` o `continuousScroll`).
+   * @returns Promesa que concluye tras persistir el override y mostrar el toast de resultado.
+   *
+   * Casos contemplados:
+   * - Sin documento activo (`!activeDoc`): retorna sin ejecutar llamadas IPC.
+   * - Error de persistencia: lo registra en consola y muestra un toast de error.
+   */
   async function setDocumentView(patch: DocumentView): Promise<void> {
     if (!activeDoc) return;
     try {
@@ -36,6 +61,15 @@
     }
   }
 
+  /**
+   * Elimina los overrides de vista del documento activo para volver a los valores globales.
+   *
+   * @returns Promesa que finaliza tras limpiar las preferencias del documento y notificar al usuario.
+   *
+   * Casos contemplados:
+   * - Sin documento activo: no realiza ninguna operación.
+   * - Fallo IPC: registra el error y muestra un toast informativo.
+   */
   async function resetDocumentView(): Promise<void> {
     if (!activeDoc) return;
     try {
@@ -47,6 +81,15 @@
     }
   }
 
+  /**
+   * Copia la configuración de vista efectiva del documento activo como nuevos valores
+   * predeterminados globales en `settings`.
+   *
+   * Casos contemplados:
+   * - Sin documento activo: retorna sin modificar los ajustes globales.
+   * - Si el documento combina overrides y valores por defecto, persiste el resultado
+   *   resuelto mediante `effectivePagesPerRow` y `effectiveContinuousScroll`.
+   */
   function saveDocumentViewAsDefault(): void {
     if (!activeDoc) return;
     updateSettings("pagesPerRow", effectivePagesPerRow(activeDoc));

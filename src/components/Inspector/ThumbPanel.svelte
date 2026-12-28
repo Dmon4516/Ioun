@@ -1,4 +1,11 @@
 <script lang="ts">
+  /**
+   * @module ThumbPanel
+   * Panel virtualizado de miniaturas del inspector. Calcula la ventana de filas
+   * visibles con overscan, coordina la visibilidad perezosa de cada `ThumbCard`
+   * mediante contexto (`ThumbVisibility`), permite ajustar el tamaño de tarjeta y
+   * mantiene centrada la página activa sin interrumpir el desplazamiento manual del usuario.
+   */
   import { setContext, untrack } from "svelte";
   import type { DocumentRecord } from "$lib/types";
   import { settings, updateSettings } from "$lib/stores/settings.svelte";
@@ -54,6 +61,18 @@
   const topRows = $derived(visibleRowStart);
   const bottomRows = $derived(Math.max(0, totalRows - visibleRowEnd - 1));
 
+  /**
+   * Mide la cantidad de columnas y la altura de fila de la cuadrícula CSS actual.
+   *
+   * @returns `true` si se obtuvieron medidas válidas de la cuadrícula; `false` si
+   *   el DOM aún no está listo o carece de dimensiones computadas.
+   *
+   * Casos contemplados / límite:
+   * - Sin `gridEl` o con `gridTemplateColumns` igual a `"none"`: retorna `false`.
+   * - Prioriza el ancho real de la primera `.thumb-card` y usa `parseFloat` de la
+   *   primera pista solo como respaldo si aún no hay tarjetas medidas.
+   * - Si el ancho resultante es `<= 0`, no actualiza `rowHeight` y retorna `false`.
+   */
   function measureGrid(): boolean {
     if (!gridEl) return false;
     const tracks = getComputedStyle(gridEl).gridTemplateColumns.split(" ").filter(Boolean);
@@ -68,14 +87,30 @@
     return true;
   }
 
+  /**
+   * Calcula y almacena la distancia vertical del inicio de la cuadrícula respecto
+   * al origen del contenido desplazable `#inspectorContent`.
+   *
+   * Casos contemplados:
+   * - Si `gridEl` o `#inspectorContent` no están presentes, no modifica `gridOffset`.
+   */
   function measureGridOffset(): void {
     if (!gridEl) return;
     const root = document.getElementById("inspectorContent");
     if (!root) return;
+    // Suma `root.scrollTop` para convertir la diferencia de coordenadas de pantalla a offset absoluto.
     gridOffset = gridEl.getBoundingClientRect().top -
       root.getBoundingClientRect().top + root.scrollTop;
   }
 
+  /**
+   * Sincroniza `scrollTop` relativo a la cuadrícula y `viewportHeight` desde el
+   * contenedor desplazable `#inspectorContent`.
+   *
+   * Casos límite:
+   * - Acota `scrollTop` con `Math.max(0, ...)` para evitar valores negativos cuando
+   *   el scroll aún está dentro de la cabecera previa a la cuadrícula.
+   */
   function readScrollState(): void {
     const root = document.getElementById("inspectorContent");
     if (!root) return;
@@ -83,6 +118,7 @@
     viewportHeight = root.clientHeight;
   }
 
+  // Recomputa geometría al cambiar el tamaño de miniatura, la proporción o el ancho de la cuadrícula.
   $effect(() => {
     void settings.thumbSizePx;
     void pageRatio;
@@ -117,9 +153,13 @@
     };
   });
 
+  // Escucha el scroll y cambios de alto del contenedor `#inspectorContent` para actualizar la ventana virtual.
   $effect(() => {
     const root = document.getElementById("inspectorContent");
     if (!root) return;
+    /**
+     * Relee la posición vertical al desplazar el panel del inspector.
+     */
     const onScroll = () => readScrollState();
     root.addEventListener("scroll", onScroll, { passive: true });
     const observer = new ResizeObserver(() => readScrollState());
@@ -131,6 +171,7 @@
     };
   });
 
+  // Vincula el observador de visibilidad perezosa al contenedor raíz y a la cuadrícula.
   $effect(() => {
     const root = document.getElementById("inspectorContent");
     visibility.attach(root, gridEl);
@@ -147,6 +188,9 @@
   $effect(() => {
     const el = gridEl;
     if (!el) return;
+    /**
+     * Activa la bandera de navegación manual y programa su desactivación tras 450 ms sin gestos.
+     */
     const mark = () => {
       userBrowsing = true;
       clearTimeout(browseIdleTimer);
@@ -169,6 +213,15 @@
    * Deja centrada la miniatura de una página. Al abrir se coloca de golpe (el
    * recorrido puede ser de cientos de filas) y al seguir al visor se anima, para
    * que la lista acompañe al documento con el mismo desplazamiento.
+   *
+   * @param page Número de página destino (base 1).
+   * @param smooth Si es `true`, anima el scroll con `behavior: "smooth"`.
+   * @returns `true` si se pudo medir el contenedor y aplicar el desplazamiento;
+   *   `false` cuando el DOM o la cuadrícula aún no son medibles.
+   *
+   * Casos límite:
+   * - Acota la fila y el desplazamiento final con `Math.max(0, ...)` para evitar
+   *   valores negativos en las primeras filas o cuando el viewport es mayor que la fila.
    */
   function centerOnPage(page: number, smooth: boolean): boolean {
     const root = document.getElementById("inspectorContent");
@@ -225,6 +278,11 @@
   });
 
 
+  /**
+   * Solicita al visor principal desplazarse suavemente a la página pulsada.
+   *
+   * @param page Número de página destino (base 1).
+   */
   function goTo(page: number) {
     requestScrollToPage(page, true);
   }

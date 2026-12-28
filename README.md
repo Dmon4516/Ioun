@@ -17,6 +17,11 @@ desde el estado actual hasta la versión estable está en
 [docs/plan-desarrollo.md](docs/plan-desarrollo.md), que prevalece si difiere del
 roadmap resumido de este README.
 
+La especificación consolidada V5/Ioun 1.0 está en
+[docs/requisitos-v1.md](docs/requisitos-v1.md). El sistema de diseño y sus
+contratos actuales están en
+[docs/Ioun_Design_System_and_Rules.md](docs/Ioun_Design_System_and_Rules.md).
+
 ## Funcionalidades
 
 - Biblioteca persistente de documentos, carpetas, categorías y papelera en SQLite.

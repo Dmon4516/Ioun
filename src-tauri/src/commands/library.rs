@@ -1,3 +1,19 @@
+//! Comandos Tauri y lógica de dominio para la gestión de la biblioteca.
+//!
+//! Este módulo centraliza:
+//! - El árbol de carpetas (`folders`), sus relaciones con documentos
+//!   (`folder_docs`) y el ordenamiento de la raíz y de cada carpeta.
+//! - La sincronización incremental de carpetas vinculadas (`synced`) con
+//!   control de concurrencia, throttle, cancelación y re-pases con
+//!   enfriamiento.
+//! - La identidad de archivos en disco (dispositivo e inodo en Unix) para
+//!   detectar movimientos y renombres externos, fusionando duplicados ante
+//!   colisiones de ruta.
+//! - El registro de rutas ignoradas (`ignored_synced_paths`) y los snapshots
+//!   de papelera al eliminar carpetas o quitar documentos de la biblioteca.
+//! - La exportación e importación completa de la biblioteca en formato JSON
+//!   versionado, con validación topológica de la jerarquía de carpetas.
+
 use crate::db::{
     self,
     models::{FolderRecord, LibrarySnapshot},
@@ -8,16 +24,23 @@ use sqlx::Row;
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 
+/// Cerrojo global que serializa las ejecuciones de sincronización contra SQLite.
 static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Instante de inicio del último pase de sincronización (manual, watcher o dirty).
 static LAST_SYNC_AT: tokio::sync::Mutex<Option<std::time::Instant>> =
     tokio::sync::Mutex::const_new(None);
+/// Indica si llegaron eventos mientras otro sync mantenía `SYNC_LOCK`.
 static SYNC_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Intervalo mínimo en milisegundos entre dos sincronizaciones iniciadas por el watcher.
 const MIN_SYNC_INTERVAL_MS: u64 = 1000;
 /// Pausa entre un sync que terminó con el flag `SYNC_DIRTY` y el re-pase, para
 /// no encadenar escaneos completos sin descanso.
 const SYNC_RERUN_COOLDOWN_MS: u64 = 2000;
 
 /// Fila de `folders` tal como se guarda en un snapshot de papelera.
+///
+/// Orden de columnas: `id`, `parent_id`, `name`, `kind`, `path`, `expanded`,
+/// `position` y `created_at`.
 type FolderSnapshotRow = (
     String,
     Option<String>,
@@ -30,6 +53,9 @@ type FolderSnapshotRow = (
 );
 
 /// Fila completa de `documents` tal como se guarda en un snapshot de papelera.
+///
+/// Incluye `category_ids` serializado como arreglo JSON para preservar
+/// asignaciones múltiples al restaurar una carpeta eliminada.
 #[derive(sqlx::FromRow)]
 struct DocumentSnapshotRow {
     id: String,
@@ -52,6 +78,17 @@ struct DocumentSnapshotRow {
     position: i64,
 }
 
+/// Determina el tipo lógico de documento a partir de la extensión de `path`.
+///
+/// # Parámetros
+/// - `path`: Ruta absoluta o relativa del archivo.
+///
+/// # Retorno
+/// Cadena estática con el tipo: `"markdown"`, `"typst"`, `"epub"` o `"pdf"`.
+///
+/// # Casos límite
+/// - Comparación insensible a mayúsculas (`MD`, `Markdown`, `TYP`, `EPUB`).
+/// - Rutas sin extensión, con extensión no UTF-8 o desconocida recaen en `"pdf"`.
 fn kind_from_extension(path: &str) -> &'static str {
     match std::path::Path::new(path)
         .extension()
@@ -66,6 +103,11 @@ fn kind_from_extension(path: &str) -> &'static str {
     }
 }
 
+/// Obtiene la marca de tiempo actual en milisegundos desde la época Unix.
+///
+/// # Retorno
+/// Milisegundos transcurridos desde `UNIX_EPOCH`, o `0` si el reloj del sistema
+/// devuelve un valor anterior a la época.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -73,6 +115,19 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Escapa los caracteres especiales de `LIKE` en SQLite usando `\` como escape.
+///
+/// # Parámetros
+/// - `path`: Prefijo de ruta literal que se usará en una cláusula `LIKE ... ESCAPE '\\'`.
+///
+/// # Retorno
+/// Cadena segura para usar como prefijo literal en `LIKE`.
+///
+/// # Casos límite
+/// - Escapa primero `\` para no duplicar los escapes introducidos para `%` y `_`.
+/// - No elimina la insensibilidad a mayúsculas de SQLite `LIKE`; quien llama
+///   debe confirmar la pertenencia exacta en Rust (por ejemplo con `starts_with`
+///   o `strip_prefix`).
 fn like_prefix(path: &str) -> String {
     path.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -90,34 +145,63 @@ static SYNC_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// después de que el usuario lo haya cancelado.
 static SYNC_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/** Cada cuántos elementos se comprueba la cancelación dentro de una raíz. */
+/// Cada cuántos elementos se comprueba la cancelación dentro de una raíz.
 const SYNC_CANCEL_CHECK_EVERY: usize = 64;
 
+/// Consulta si se ha solicitado la cancelación del sync en curso.
+///
+/// # Retorno
+/// `true` si el flag `SYNC_CANCEL` está activo con ordenamiento `SeqCst`.
 fn sync_cancelled() -> bool {
     SYNC_CANCEL.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Consulta si la sincronización automática permanece pausada tras una cancelación.
+///
+/// # Retorno
+/// `true` si el flag `SYNC_PAUSED` está activo con ordenamiento `SeqCst`.
 fn sync_paused() -> bool {
     SYNC_PAUSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Progreso del sync hacia la UI (`sync-progress`).
+/// Carga útil de progreso del sync emitida hacia la UI en el evento `sync-progress`.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncProgress {
+    /// Fase actual (`"scan"`, `"done"` o `"error"`).
     phase: &'static str,
+    /// Ruta de la raíz que se está escaneando, si aplica.
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    /// Mensaje de error cuando `phase` es `"error"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    /// Indica si la base de datos cambió durante la sincronización.
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<bool>,
 }
 
+/// Emite un evento `sync-progress` hacia el frontend ignorando errores de envío.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri.
+/// - `progress`: Estado de progreso serializable.
 fn emit_sync_progress(app: &tauri::AppHandle, progress: SyncProgress) {
     let _ = app.emit("sync-progress", progress);
 }
 
+/// Ejecuta una sincronización completa de carpetas vinculadas aplicando throttle.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri para emitir progreso.
+///
+/// # Retorno
+/// `Ok(true)` si se aplicaron cambios en la base de datos, `Ok(false)` si no
+/// hubo cambios, si el sync está pausado, si está en cooldown o si otro sync ya
+/// posee `SYNC_LOCK`.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de sincronización de raíces.
 pub async fn sync_synced_folders_throttled(app: &tauri::AppHandle) -> Result<bool, String> {
     sync_throttled(app, None).await
 }
@@ -125,6 +209,17 @@ pub async fn sync_synced_folders_throttled(app: &tauri::AppHandle) -> Result<boo
 /// Variante del watcher: solo se resincronizan las raíces afectadas por las
 /// rutas cambiadas. Evita reescanear carpetas grandes ajenas al cambio (la
 /// causa de que una carpeta «ya cargada» se estuviera sincronizando sin parar).
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri para emitir progreso.
+/// - `paths`: Lista de rutas reportadas como modificadas por el watcher.
+///
+/// # Retorno
+/// `Ok(true)` si alguna raíz afectada cambió la biblioteca; `Ok(false)` en caso
+/// contrario o cuando la ejecución se omite por pausa, throttle o bloqueo.
+///
+/// # Errores
+/// Propaga errores de acceso a la base de datos o al sincronizar las raíces.
 pub async fn sync_synced_folders_for_paths(
     app: &tauri::AppHandle,
     paths: &[std::path::PathBuf],
@@ -132,6 +227,27 @@ pub async fn sync_synced_folders_for_paths(
     sync_throttled(app, Some(paths)).await
 }
 
+/// Implementación compartida de sincronización con pausa, throttle y `try_lock`.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri.
+/// - `paths`: Subconjunto de rutas modificadas (`Some`) o escaneo total (`None`).
+///
+/// # Retorno
+/// `Ok(true)` si la sincronización produjo cambios persistidos, `Ok(false)` si
+/// se omitió o no hubo diferencias.
+///
+/// # Errores
+/// Propaga cualquier error producido por `sync_synced_folders_inner`.
+///
+/// # Casos
+/// - Si `SYNC_PAUSED` está activo, retorna inmediatamente sin tocar `LAST_SYNC_AT`.
+/// - Si no ha transcurrido `MIN_SYNC_INTERVAL_MS` desde el último intento, omite
+///   el pase.
+/// - Si `SYNC_LOCK` ya está ocupado, marca `SYNC_DIRTY = true` para programar un
+///   re-pase diferido al liberar el cerrojo en lugar de bloquear al watcher.
+/// - Al finalizar el pase, programa un posible re-pase dirty y emite el evento
+///   final (`done` o `error`).
 async fn sync_throttled(
     app: &tauri::AppHandle,
     paths: Option<&[std::path::PathBuf]>,
@@ -139,6 +255,8 @@ async fn sync_throttled(
     if sync_paused() {
         return Ok(false);
     }
+    // Se actualiza la marca de tiempo antes de intentar adquirir SYNC_LOCK para
+    // evitar ráfagas repetidas mientras vence MIN_SYNC_INTERVAL_MS.
     let mut last_sync_at = LAST_SYNC_AT.lock().await;
     let now = std::time::Instant::now();
     if last_sync_at.is_some_and(|last| {
@@ -175,6 +293,14 @@ async fn sync_throttled(
 /// enfriamiento y se hace **un solo** pase completo: los eventos que lleguen
 /// durante ese pase volverán a marcar el flag y provocarán otro re-pase, pero
 /// siempre espaciado por el enfriamiento.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri clonado para la tarea en segundo plano.
+///
+/// # Casos límite
+/// - Si `SYNC_PAUSED` está activo o `SYNC_DIRTY` ya era `false`, no agenda nada.
+/// - Revalida `sync_paused()` tras el `sleep` porque el usuario pudo cancelar
+///   durante el periodo de enfriamiento.
 fn schedule_dirty_rerun(app: &tauri::AppHandle) {
     if sync_paused() || !SYNC_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -189,6 +315,21 @@ fn schedule_dirty_rerun(app: &tauri::AppHandle) {
     });
 }
 
+/// Ejecuta una sincronización completa esperando a adquirir `SYNC_LOCK`.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri para emitir eventos de progreso.
+///
+/// # Retorno
+/// `Ok(true)` si hubo cambios en la base de datos, `Ok(false)` si el sync está
+/// pausado o no se detectaron diferencias.
+///
+/// # Errores
+/// Propaga errores devueltos por `sync_synced_folders_inner`.
+///
+/// # Casos
+/// - Actualiza `LAST_SYNC_AT` bajo bloqueo para que el watcher respete el
+///   enfriamiento inmediatamente después de un pase forzado.
 async fn sync_synced_folders_force(app: &tauri::AppHandle) -> Result<bool, String> {
     if sync_paused() {
         return Ok(false);
@@ -203,6 +344,11 @@ async fn sync_synced_folders_force(app: &tauri::AppHandle) -> Result<bool, Strin
     result
 }
 
+/// Traduce el resultado final de un sync a un evento `sync-progress` de cierre.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri.
+/// - `result`: Resultado booleano (`changed`) o mensaje de error del sync.
 fn emit_sync_result(app: &tauri::AppHandle, result: &Result<bool, String>) {
     match result {
         Ok(changed) => emit_sync_progress(
@@ -229,6 +375,20 @@ fn emit_sync_result(app: &tauri::AppHandle, result: &Result<bool, String>) {
 /// Arranca el sync y vuelve enseguida: con miles de archivos el `invoke` se
 /// quedaba esperando y la app parecía colgada. El progreso llega por
 /// `sync-progress` y la cancelación por `cancel_sync`.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri.
+///
+/// # Retorno
+/// `Ok(())` una vez despachada la tarea en segundo plano.
+///
+/// # Errores
+/// No devuelve errores directos de escaneo; los fallos se registran en consola
+/// y se notifican al frontend mediante el evento `sync-progress` (`phase = "error"`).
+///
+/// # Casos
+/// - Actúa también como reanudación explícita: limpia `SYNC_PAUSED` y
+///   `SYNC_CANCEL` y emite `sync-paused` con valor `false`.
 #[tauri::command]
 pub async fn sync_synced_folders(app: tauri::AppHandle) -> Result<(), String> {
     // Este comando es también la acción explícita de reanudar.
@@ -246,6 +406,17 @@ pub async fn sync_synced_folders(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Solicita cancelar el sync en curso y pausa futuras sincronizaciones automáticas.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri para emitir `sync-paused`.
+///
+/// # Retorno
+/// Siempre `Ok(())`.
+///
+/// # Casos
+/// - La transacción en curso concluye de forma segura antes de detener el bucle.
+/// - El estado pausado persiste hasta que se invoque `sync_synced_folders`.
 #[tauri::command]
 pub async fn cancel_sync(app: tauri::AppHandle) -> Result<(), String> {
     SYNC_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -256,11 +427,26 @@ pub async fn cancel_sync(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Devuelve si la sincronización automática se encuentra actualmente pausada.
+///
+/// # Retorno
+/// `Ok(true)` si `SYNC_PAUSED` está activo, `Ok(false)` en caso contrario.
 #[tauri::command]
 pub async fn is_sync_paused() -> Result<bool, String> {
     Ok(sync_paused())
 }
 
+/// Obtiene el pool global de SQLite y delega la sincronización en `sync_synced_folders_with_pool`.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri.
+/// - `paths`: Rutas cambiadas para acotar raíces, o `None` para escaneo completo.
+///
+/// # Retorno
+/// `Ok(true)` si hubo modificaciones en la base de datos.
+///
+/// # Errores
+/// Devuelve el error de inicialización del pool o el propagado por la sincronización.
 async fn sync_synced_folders_inner(
     app: &tauri::AppHandle,
     paths: Option<&[std::path::PathBuf]>,
@@ -269,6 +455,23 @@ async fn sync_synced_folders_inner(
     sync_synced_folders_with_pool(pool, Some(app), paths).await
 }
 
+/// Ejecuta la sincronización sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool de conexiones SQLite.
+/// - `app`: Manejador opcional de Tauri (es `None` en pruebas sin UI).
+/// - `paths`: Rutas afectadas (`Some`) o `None` para sincronizar todas las raíces.
+///
+/// # Retorno
+/// `Ok(true)` si se realizaron cambios, `Ok(false)` si el sync está pausado o no
+/// hubo diferencias.
+///
+/// # Errores
+/// Propaga errores SQL o de lectura de raíces.
+///
+/// # Casos
+/// - Reinicia `SYNC_CANCEL` al comenzar para que una cancelación previa no
+///   bloquee indefinidamente los escaneos posteriores del watcher o polling.
 async fn sync_synced_folders_with_pool(
     pool: &sqlx::SqlitePool,
     app: Option<&tauri::AppHandle>,
@@ -289,6 +492,11 @@ async fn sync_synced_folders_with_pool(
     }
 }
 
+/// Emite progreso de sincronización únicamente cuando existe un `AppHandle`.
+///
+/// # Parámetros
+/// - `app`: Manejador opcional de Tauri.
+/// - `progress`: Carga útil del evento `sync-progress`.
 fn report(app: Option<&tauri::AppHandle>, progress: SyncProgress) {
     if let Some(app) = app {
         emit_sync_progress(app, progress);
@@ -302,6 +510,20 @@ fn report(app: Option<&tauri::AppHandle>, progress: SyncProgress) {
 /// Cada raíz se escribe en **una sola transacción** (`sync_root`): SQLite
 /// serializa las escrituras, así que una transacción por archivo multiplicaba
 /// por seis los commits de una biblioteca grande.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `app`: Manejador opcional de Tauri para emitir progreso.
+///
+/// # Retorno
+/// `Ok(true)` si al menos una raíz modificó la base de datos.
+///
+/// # Errores
+/// Propaga errores al consultar raíces o al sincronizar alguna de ellas.
+///
+/// # Casos
+/// - Comprueba `sync_cancelled()` entre raíces para detener el bucle sin
+///   comenzar transacciones adicionales.
 async fn sync_all_roots(
     pool: &sqlx::SqlitePool,
     app: Option<&tauri::AppHandle>,
@@ -323,6 +545,24 @@ async fn sync_all_roots(
 /// especial una carpeta grande ya cargada) por un cambio en otra era la causa de
 /// que la biblioteca se resincronizara sin parar en carpetas con actividad
 /// continua (p. ej. iCloud Drive).
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `app`: Manejador opcional de Tauri para emitir progreso.
+/// - `changed_paths`: Rutas notificadas como modificadas por el watcher.
+///
+/// # Retorno
+/// `Ok(true)` si alguna raíz cambió o se desvinculó por volverse inaccesible.
+///
+/// # Errores
+/// Propaga errores de consulta o de actualización en SQLite.
+///
+/// # Casos límite
+/// - Si `changed_paths` está vacío, delega en un escaneo completo (`sync_all_roots`).
+/// - Si una raíz no puede canonicalizarse (desapareció o perdió permisos),
+///   elimina su subárbol con `remove_root_subtree` igual que en el sync completo.
+/// - Si una ruta modificada no puede canonicalizarse (p. ej. fue borrada), usa
+///   la ruta original para comprobar `starts_with` contra la raíz canónica.
 async fn sync_roots_containing(
     pool: &sqlx::SqlitePool,
     app: Option<&tauri::AppHandle>,
@@ -356,6 +596,16 @@ async fn sync_roots_containing(
 }
 
 /// Raíces sincronizadas y rutas ignoradas, para un pase de sync.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// Tupla con la lista de pares `(root_id, folder_path)` de carpetas raíz
+/// sincronizadas y el conjunto de `PathBuf` registrados en `ignored_synced_paths`.
+///
+/// # Errores
+/// Devuelve un error si falla cualquiera de las dos consultas `SELECT`.
 async fn synced_roots(
     pool: &sqlx::SqlitePool,
 ) -> Result<(Vec<(String, String)>, Vec<std::path::PathBuf>), String> {
@@ -378,6 +628,27 @@ async fn synced_roots(
 
 /// Sincroniza una única raíz. Comparte el cuerpo entre el pase completo y el
 /// pase acotado a las rutas que cambió el watcher.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `app`: Manejador opcional de Tauri para emitir la fase `"scan"`.
+/// - `root_id`: Identificador de la carpeta raíz sincronizada en `folders`.
+/// - `folder_path`: Ruta en disco guardada en la fila de la raíz.
+/// - `ignored_paths`: Lista de rutas excluidas del recorrido.
+///
+/// # Retorno
+/// `Ok(true)` si hubo cambios persistidos o si la raíz se eliminó por ser
+/// inaccesible; `Ok(false)` si la lectura del árbol falló o no hubo diferencias.
+///
+/// # Errores
+/// Propaga errores SQL ocurridos al desvincular la raíz o al ejecutar `sync_root`.
+///
+/// # Casos
+/// - El recorrido de disco se ejecuta en `spawn_blocking` para no bloquear el
+///   runtime asíncrono.
+/// - La propia raíz nunca se filtra por `ignored_paths`.
+/// - Los directorios se ordenan por profundidad (`components().count()`) para
+///   garantizar que cada padre exista antes que sus hijos en `sync_root`.
 async fn sync_one_root(
     pool: &sqlx::SqlitePool,
     app: Option<&tauri::AppHandle>,
@@ -442,7 +713,25 @@ async fn sync_one_root(
     sync_root(pool, root_id, &root_path, &directories, &files_by_directory).await
 }
 
-/// Desvincula los documentos de un subárbol de carpetas y lo elimina.
+/// Desvincula los documentos de un subárbol de carpetas y lo elimina en una transacción.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `root_id`: Identificador de la carpeta raíz que se va a eliminar.
+///
+/// # Retorno
+/// `Ok(())` cuando las relaciones, los documentos huérfanos y el subárbol han
+/// sido actualizados y confirmados.
+///
+/// # Errores
+/// Devuelve un error si falla alguna operación SQL o el commit de la transacción.
+///
+/// # Casos
+/// - Borra primero `folder_docs` y después invoca `detach_documents`, de modo
+///   que solo salen de la biblioteca los documentos que ya no pertenecen a
+///   ninguna otra carpeta.
+/// - Elimina las carpetas en orden inverso al recorrido recursivo (hojas antes
+///   que padres) para respetar las restricciones de integridad.
 async fn remove_root_subtree(pool: &sqlx::SqlitePool, root_id: &str) -> Result<(), String> {
     let mut transaction = pool.begin().await.map_err(|e| e.to_string())?;
     let child_folders = folder_subtree(&mut transaction, root_id).await?;
@@ -476,7 +765,18 @@ async fn remove_root_subtree(pool: &sqlx::SqlitePool, root_id: &str) -> Result<(
     transaction.commit().await.map_err(|e| e.to_string())
 }
 
-/// Una carpeta y todo su subárbol.
+/// Obtiene el identificador de una carpeta y de todo su subárbol descendiente.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `folder_id`: Identificador de la carpeta raíz del subárbol.
+///
+/// # Retorno
+/// Lista de IDs comenzando por `folder_id` seguida de sus descendientes en
+/// orden de expansión del CTE recursivo.
+///
+/// # Errores
+/// Propaga errores SQL del `WITH RECURSIVE`.
 async fn folder_subtree(
     conn: &mut sqlx::SqliteConnection,
     folder_id: &str,
@@ -498,6 +798,16 @@ async fn folder_subtree(
 
 /// Saca del índice de la biblioteca los documentos indicados, respetando los que
 /// sigan vinculados a otra carpeta.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `doc_ids`: Conjunto de identificadores de documentos candidatos.
+///
+/// # Retorno
+/// `Ok(())` al procesar todos los identificadores.
+///
+/// # Errores
+/// Propaga errores SQL al ejecutar el `UPDATE` condicional.
 async fn detach_documents(
     conn: &mut sqlx::SqliteConnection,
     doc_ids: &std::collections::HashSet<String>,
@@ -517,6 +827,28 @@ async fn detach_documents(
 }
 
 /// Sincroniza una raíz completa dentro de **una única transacción**.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `root_id`: Identificador de la carpeta raíz sincronizada.
+/// - `root_path`: Ruta canónica de la raíz en disco.
+/// - `directories`: Directorios hallados en disco, ordenados por profundidad.
+/// - `files_by_directory`: Mapa de ruta de directorio a rutas de archivos PDF.
+///
+/// # Retorno
+/// `Ok(true)` si se crearon, actualizaron o eliminaron carpetas o vínculos;
+/// `Ok(false)` si el estado en SQLite ya coincidía con el disco.
+///
+/// # Errores
+/// Propaga errores de lectura de archivos pendientes, inconsistencias de
+/// jerarquía (padre faltante) o fallos SQL / commit.
+///
+/// # Casos
+/// - Resuelve `collect_pending_files` (incluido el conteo de páginas de PDFs)
+///   antes de abrir la transacción para no retener el lock de escritura.
+/// - Detecta subcarpetas nuevas, renombradas o movidas dentro del árbol.
+/// - Si `sync_cancelled()` se activa a mitad del recorrido, omite la poda de
+///   carpetas obsoletas para no borrar entradas válidas por un escaneo parcial.
 async fn sync_root(
     pool: &sqlx::SqlitePool,
     root_id: &str,
@@ -644,6 +976,8 @@ async fn sync_root(
         .fetch_all(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?;
+        // Desvincular únicamente documentos que ya no aparecen en el listado en
+        // disco para este directorio; los vínculos en otras carpetas se respetan.
         for (doc_id, path) in existing {
             if expected.contains(&path) {
                 continue;
@@ -712,19 +1046,33 @@ async fn sync_root(
 /// Un archivo que hay que añadir o actualizar, con el recuento de páginas ya
 /// resuelto.
 struct PendingFile {
+    /// Ruta absoluta canónica del archivo en disco.
     path: String,
+    /// Tamaño del archivo en bytes.
     size: i64,
+    /// Última fecha de modificación en milisegundos desde `UNIX_EPOCH`.
     modified: i64,
+    /// Total de páginas del PDF (`0` si no pudo determinarse al indexar).
     pages: i64,
+    /// Identificador de dispositivo del sistema de archivos (Unix).
     device_id: Option<i64>,
+    /// Número de inodo del archivo (Unix) para detectar movimientos/renombres.
     inode: Option<i64>,
 }
 
+/// Extrae la identidad persistente `(device_id, inode)` de un archivo en Unix.
+///
+/// # Parámetros
+/// - `metadata`: Metadatos obtenidos mediante `std::fs::metadata`.
+///
+/// # Retorno
+/// En plataformas Unix devuelve `(Some(dev), Some(ino))`; en otras plataformas
+/// devuelve `(None, None)`.
 fn file_identity(metadata: &std::fs::Metadata) -> (Option<i64>, Option<i64>) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return (Some(metadata.dev() as i64), Some(metadata.ino() as i64));
+        (Some(metadata.dev() as i64), Some(metadata.ino() as i64))
     }
     #[cfg(not(unix))]
     {
@@ -733,7 +1081,29 @@ fn file_identity(metadata: &std::fs::Metadata) -> (Option<i64>, Option<i64>) {
     }
 }
 
-/// Archivos de la raíz que cambiaron desde el último sync, `directorio → archivos`.
+/// Archivos de la raíz que cambiaron desde el último sync, agrupados por `directorio → archivos`.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite para consultar vínculos actuales y `synced_file_state`.
+/// - `directories`: Lista de directorios de la raíz en disco.
+/// - `files_by_directory`: Mapa con las rutas de archivos encontradas por directorio.
+///
+/// # Retorno
+/// Mapa con únicamente los archivos nuevos, modificados, con identidad cambiada
+/// o aún no vinculados en `folder_docs`.
+///
+/// # Errores
+/// Propaga errores SQL al leer `folder_docs`, `synced_file_state` o al resolver páginas.
+///
+/// # Casos límite
+/// - Se ejecuta **antes** de abrir la transacción de escritura porque
+///   `resolve_pages` parsea el PDF completo.
+/// - Un archivo cuyo estado en `synced_file_state` registró un `error` previo
+///   se considera al día si no cambió de tamaño, fecha, dispositivo ni inodo.
+/// - Comprueba `sync_cancelled()` cada `SYNC_CANCEL_CHECK_EVERY` archivos; si se
+///   cancela, devuelve los pendientes recopilados hasta ese momento.
+/// - Si un archivo desaparece o falla `metadata` entre el escaneo y la
+///   inspección, se omite y el siguiente sync confirmará su ausencia.
 async fn collect_pending_files(
     pool: &sqlx::SqlitePool,
     directories: &[std::path::PathBuf],
@@ -780,15 +1150,18 @@ async fn collect_pending_files(
                 .map(|duration| duration.as_millis() as i64)
                 .unwrap_or(0);
             let (device_id, inode) = file_identity(&metadata);
-            let state: Option<(i64, i64, Option<String>, Option<i64>, Option<i64>)> =
-                sqlx::query_as(
-                    "SELECT size_bytes, modified_at, error, device_id, inode \
+            // Tupla `(size_bytes, modified_at, error, device_id, inode)`.
+            type SyncedFileStateRow = (i64, i64, Option<String>, Option<i64>, Option<i64>);
+            let state: Option<SyncedFileStateRow> = sqlx::query_as(
+                "SELECT size_bytes, modified_at, error, device_id, inode \
                  FROM synced_file_state WHERE path = ?",
-                )
-                .bind(path)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| e.to_string())?;
+            )
+            .bind(path)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            // Un archivo está al día si coinciden tamaño, fecha, dispositivo e
+            // inodo; si no tuvo error previo también debe seguir vinculado a la carpeta.
             let up_to_date = state.as_ref().is_some_and(
                 |(old_size, old_modified, error, old_device, old_inode)| {
                     *old_size == size
@@ -826,7 +1199,23 @@ async fn collect_pending_files(
     Ok(pending)
 }
 
-/// Escribe en la base el resultado de sincronizar un archivo.
+/// Escribe en la base el resultado de sincronizar un archivo individual.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `folder_id`: Carpeta sincronizada destino.
+/// - `file`: Metadatos y recuento de páginas previamente resueltos.
+///
+/// # Retorno
+/// Siempre `Ok(true)` para indicar que la raíz sufrió cambios.
+///
+/// # Errores
+/// Propaga errores al reasociar un archivo movido, insertarlo/actualizarlo o
+/// hacer upsert en `synced_file_state`.
+///
+/// # Casos
+/// - Invoca primero `rebind_moved_file` para conservar historial, posición,
+///   anotaciones y categorías si el mismo inodo apareció en una ruta distinta.
 async fn apply_pending_file(
     conn: &mut sqlx::SqliteConnection,
     folder_id: &str,
@@ -852,6 +1241,26 @@ async fn apply_pending_file(
     Ok(true)
 }
 
+/// Reasocia un documento y su estado de sincronización si el archivo fue movido
+/// o renombrado conservando `(device_id, inode)`.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `new_path`: Nueva ruta absoluta en disco.
+/// - `device_id`: ID de dispositivo del archivo actual, si está disponible.
+/// - `inode`: Número de inodo del archivo actual, si está disponible.
+///
+/// # Retorno
+/// `Ok(())` tanto si se detectó y reasoció un movimiento como si no hubo coincidencia.
+///
+/// # Errores
+/// Propaga errores SQL al consultar o actualizar `synced_file_state` y `documents`.
+///
+/// # Casos límite
+/// - Si `device_id` o `inode` son `None` (p. ej. fuera de Unix), no hace nada.
+/// - Si no existe una entrada previa en `synced_file_state` con el mismo par
+///   `(device_id, inode)` y distinta ruta, retorna sin modificar registros.
+/// - Actualiza `title` al nombre de archivo de `new_path` con fallback `"Documento.pdf"`.
 async fn rebind_moved_file(
     conn: &mut sqlx::SqliteConnection,
     new_path: &str,
@@ -861,6 +1270,7 @@ async fn rebind_moved_file(
     let (Some(device_id), Some(inode)) = (device_id, inode) else {
         return Ok(());
     };
+    // Buscar otra ruta registrada para el mismo archivo físico en Unix.
     let old_path: Option<String> = sqlx::query_scalar(
         "SELECT path FROM synced_file_state \
          WHERE device_id = ? AND inode = ? AND path != ? LIMIT 1",
@@ -906,6 +1316,20 @@ async fn rebind_moved_file(
 /// tamaño y, si no, parsea el archivo. Un PDF corrupto o demasiado grande no
 /// impide añadirlo: se indexa con 0 páginas y pdf.js corrige el total al abrirlo
 /// (`update_document_pages`). Nunca se llama dentro de una transacción.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite para consultar el caché de `pages`.
+/// - `path`: Ruta del archivo PDF en disco.
+///
+/// # Retorno
+/// Número de páginas detectado, o `0` si el conteo falla o el PDF no se pudo leer.
+///
+/// # Errores
+/// Devuelve error si el archivo no existe, falla `metadata` o falla la consulta SQL.
+///
+/// # Casos límite
+/// - Un valor cacheado de `0` se trata como desconocido y fuerza un nuevo intento
+///   de conteo en `spawn_blocking`.
 async fn resolve_pages(pool: &sqlx::SqlitePool, path: &str) -> Result<i64, String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len() as i64;
     let existing: Option<i64> =
@@ -937,6 +1361,22 @@ async fn resolve_pages(pool: &sqlx::SqlitePool, path: &str) -> Result<i64, Strin
     }
 }
 
+/// Desvincula un documento de una carpeta sincronizada y compacta las posiciones.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `folder_id`: Carpeta de la que desapareció el archivo.
+/// - `doc_id`: Identificador del documento a desvincular.
+///
+/// # Retorno
+/// `Ok(())` tras actualizar `folder_docs` y, si procede, `documents.in_library`.
+///
+/// # Errores
+/// Propaga errores SQL al leer, eliminar o renumerar posiciones.
+///
+/// # Casos
+/// - Solo pone `in_library = 0` si el documento no conserva vínculos en ninguna
+///   otra carpeta de `folder_docs`.
 async fn detach_synced_document(
     conn: &mut sqlx::SqliteConnection,
     folder_id: &str,
@@ -982,12 +1422,31 @@ async fn detach_synced_document(
 // Listado y comandos básicos
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Devuelve una instantánea completa de toda la estructura de la biblioteca.
+///
+/// # Retorno
+/// `LibrarySnapshot` con todas las carpetas (raíces primero), documentos en raíz,
+/// mapa `folder_docs` y conteo de subcarpetas por carpeta.
+///
+/// # Errores
+/// Propaga errores al obtener el pool o al ejecutar las consultas SQL.
 #[tauri::command]
 pub async fn list_library() -> Result<LibrarySnapshot, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     list_library_inner(pool).await
 }
 
+/// Construye el `LibrarySnapshot` completo usando un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// Instantánea con la jerarquía entera de carpetas, `root_doc_ids`,
+/// `folder_docs` y `folder_child_counts`.
+///
+/// # Errores
+/// Propaga errores SQL de cualquiera de las consultas del snapshot.
 pub async fn list_library_inner(pool: &sqlx::SqlitePool) -> Result<LibrarySnapshot, String> {
     let folders: Vec<FolderRecord> = sqlx::query_as(
         "SELECT id, parent_id, name, kind, path, expanded, position, created_at \
@@ -1008,12 +1467,29 @@ pub async fn list_library_inner(pool: &sqlx::SqlitePool) -> Result<LibrarySnapsh
 /// Solo las carpetas raíz, pero con el mapa `carpeta → documentos` **completo**:
 /// así el índice `docId → carpeta` del frontend sigue siendo válido y los hijos
 /// de cada carpeta se piden al expandirla (`list_folder_children`).
+///
+/// # Retorno
+/// `LibrarySnapshot` cuya lista `folders` contiene únicamente carpetas raíz.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de consulta SQL.
 #[tauri::command]
 pub async fn list_library_root() -> Result<LibrarySnapshot, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     list_library_root_inner(pool).await
 }
 
+/// Implementación interna de `list_library_root` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// Instantánea con solo carpetas donde `parent_id IS NULL`, manteniendo
+/// completos `root_doc_ids`, `folder_docs` y `folder_child_counts`.
+///
+/// # Errores
+/// Propaga errores SQL al consultar carpetas, vínculos o contadores.
 pub async fn list_library_root_inner(pool: &sqlx::SqlitePool) -> Result<LibrarySnapshot, String> {
     let folders: Vec<FolderRecord> = sqlx::query_as(
         "SELECT id, parent_id, name, kind, path, expanded, position, created_at \
@@ -1031,20 +1507,42 @@ pub async fn list_library_root_inner(pool: &sqlx::SqlitePool) -> Result<LibraryS
     })
 }
 
+/// Respuesta de carga diferida con las subcarpetas directas de una carpeta.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderChildren {
+    /// Subcarpetas hijas ordenadas por `position` ascendente.
     pub folders: Vec<FolderRecord>,
 }
 
 /// Hijos directos de una carpeta. Los documentos de la carpeta ya vienen en
 /// `folderDocs`, así que aquí solo hacen falta las subcarpetas.
+///
+/// # Parámetros
+/// - `folder_id`: Identificador de la carpeta padre que se expande.
+///
+/// # Retorno
+/// Estructura `FolderChildren` con las subcarpetas directas.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de consulta SQL.
 #[tauri::command]
 pub async fn list_folder_children(folder_id: String) -> Result<FolderChildren, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     list_folder_children_inner(pool, &folder_id).await
 }
 
+/// Consulta las subcarpetas directas de `folder_id` usando un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `folder_id`: Identificador de la carpeta padre.
+///
+/// # Retorno
+/// `FolderChildren` ordenado por `position ASC`.
+///
+/// # Errores
+/// Propaga errores SQL si falla la consulta.
 pub async fn list_folder_children_inner(
     pool: &sqlx::SqlitePool,
     folder_id: &str,
@@ -1063,6 +1561,16 @@ pub async fn list_folder_children_inner(
 
 /// Número de subcarpetas de cada carpeta: con el árbol bajo demanda el frontend
 /// no las conoce hasta expandir, pero el contador de cada fila debe ser exacto.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// Mapa `parent_id → cantidad de hijas directas`. Las carpetas hoja no aparecen
+/// en el mapa (su cuenta implícita es `0`).
+///
+/// # Errores
+/// Propaga errores SQL o de lectura de columnas del resultado.
 async fn folder_child_counts(
     pool: &sqlx::SqlitePool,
 ) -> Result<std::collections::HashMap<String, i64>, String> {
@@ -1083,6 +1591,17 @@ async fn folder_child_counts(
     Ok(counts)
 }
 
+/// Lista los IDs de documentos visibles en la raíz de la biblioteca.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// IDs de documentos con `in_library = 1` sin vínculo en `folder_docs`,
+/// ordenados por `position ASC, created_at ASC, rowid ASC`.
+///
+/// # Errores
+/// Propaga errores SQL al ejecutar la consulta.
 async fn root_doc_ids(pool: &sqlx::SqlitePool) -> Result<Vec<String>, String> {
     sqlx::query_scalar(
         "SELECT id FROM documents \
@@ -1094,6 +1613,17 @@ async fn root_doc_ids(pool: &sqlx::SqlitePool) -> Result<Vec<String>, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Calcula la siguiente posición libre al final de la raíz de la biblioteca.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+///
+/// # Retorno
+/// `0` si la raíz está vacía, o `MAX(position) + 1` entre los documentos raíz
+/// con `in_library = 1`.
+///
+/// # Errores
+/// Propaga errores SQL del agregado.
 async fn next_root_position(conn: &mut sqlx::SqliteConnection) -> Result<i64, String> {
     sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM documents \
@@ -1104,6 +1634,19 @@ async fn next_root_position(conn: &mut sqlx::SqliteConnection) -> Result<i64, St
     .map_err(|e| e.to_string())
 }
 
+/// Desvincula un documento de su carpeta actual (si pertenece a alguna) y
+/// compacta las posiciones de los hermanos restantes.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `doc_id`: Identificador del documento a desvincular.
+///
+/// # Retorno
+/// `Some((folder_id, old_position))` si el documento estaba en una carpeta;
+/// `None` si ya estaba en la raíz.
+///
+/// # Errores
+/// Propaga errores SQL al consultar, borrar o reordenar `folder_docs`.
 async fn unlink_document_from_folder(
     conn: &mut sqlx::SqliteConnection,
     doc_id: &str,
@@ -1117,6 +1660,20 @@ async fn unlink_document_from_folder(
     unlink_document_from_folder_at(conn, doc_id, current).await
 }
 
+/// Variante de `unlink_document_from_folder` que recibe la posición actual ya
+/// consultada para evitar un `SELECT` redundante.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `doc_id`: Identificador del documento.
+/// - `current`: Tupla opcional `(folder_id, position)` conocida de antemano.
+///
+/// # Retorno
+/// La misma tupla `current` si existía un vínculo que se eliminó, o `None`.
+///
+/// # Errores
+/// Propaga errores SQL al eliminar la fila o decrementar las posiciones
+/// posteriores dentro de la carpeta.
 async fn unlink_document_from_folder_at(
     conn: &mut sqlx::SqliteConnection,
     doc_id: &str,
@@ -1144,6 +1701,18 @@ async fn unlink_document_from_folder_at(
     Ok(Some((folder_id, position)))
 }
 
+/// Construye el mapa completo `folder_id → Vec<doc_id>` para los documentos en
+/// biblioteca.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// Mapa con los IDs de documentos (`in_library = 1`) ordenados por `position ASC`
+/// dentro de cada carpeta.
+///
+/// # Errores
+/// Propaga errores SQL o de extracción de columnas.
 async fn folder_docs_map(
     pool: &sqlx::SqlitePool,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
@@ -1166,6 +1735,24 @@ async fn folder_docs_map(
     Ok(folder_docs)
 }
 
+/// Transfiere los vínculos de `folder_docs` de un documento duplicado al
+/// documento ganador durante una fusión por colisión de rutas.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `from_doc_id`: ID del documento duplicado que será eliminado.
+/// - `to_doc_id`: ID del documento que permanece.
+///
+/// # Retorno
+/// `Ok(())` una vez migrados o descartados los vínculos y reindexadas las carpetas.
+///
+/// # Errores
+/// Propaga errores SQL al consultar, actualizar, borrar o reindexar `folder_docs`.
+///
+/// # Casos límite
+/// - Si `to_doc_id` ya tiene un vínculo en `folder_docs`, se elimina el vínculo
+///   de `from_doc_id` para evitar duplicidad.
+/// - Tras cada carpeta afectada se llama a `reindex_folder_docs` para no dejar huecos.
 async fn merge_folder_links(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     from_doc_id: &str,
@@ -1206,6 +1793,17 @@ async fn merge_folder_links(
     Ok(())
 }
 
+/// Renumera consecutivamente (`0..N`) las posiciones de los documentos de una carpeta.
+///
+/// # Parámetros
+/// - `tx`: Transacción SQLite activa.
+/// - `folder_id`: Identificador de la carpeta a compactar.
+///
+/// # Retorno
+/// `Ok(())` al actualizar todas las filas ordenadas por `(position, doc_id)`.
+///
+/// # Errores
+/// Propaga errores SQL de lectura o actualización.
 async fn reindex_folder_docs(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     folder_id: &str,
@@ -1229,6 +1827,23 @@ async fn reindex_folder_docs(
     Ok(())
 }
 
+/// Añade o refresca un archivo PDF en la biblioteca y opcionalmente lo vincula
+/// a una carpeta.
+///
+/// # Parámetros
+/// - `path`: Ruta local del archivo PDF.
+/// - `folder_id`: Carpeta destino opcional (`None` lo coloca en la raíz).
+///
+/// # Retorno
+/// El `DocumentRecord` creado o actualizado.
+///
+/// # Errores
+/// Devuelve error si la ruta no es un PDF válido, falla la lectura de metadatos
+/// o falla alguna operación SQLite.
+///
+/// # Casos
+/// - Resuelve el conteo de páginas fuera de la transacción SQLite para evitar
+///   retener el bloqueo de escritura al parsear PDFs grandes.
 #[tauri::command]
 pub async fn add_file(
     path: String,
@@ -1245,6 +1860,18 @@ pub async fn add_file(
     Ok(record)
 }
 
+/// Valida que la ruta indicada corresponda a un archivo PDF regular y con
+/// cabecera mágica `%PDF-`.
+///
+/// # Parámetros
+/// - `path`: Ruta del archivo proporcionada por el usuario o la UI.
+///
+/// # Retorno
+/// `Ok(())` si cumple extensión, tipo de archivo y firma binaria.
+///
+/// # Errores
+/// Devuelve un mensaje legible en español si la extensión no es `.pdf`, no es
+/// un archivo regular, no puede leerse o carece de los 5 bytes `%PDF-`.
 fn validate_imported_pdf_path(path: &str) -> Result<(), String> {
     let file_path = std::path::Path::new(path);
     let extension_is_pdf = file_path
@@ -1258,6 +1885,7 @@ fn validate_imported_pdf_path(path: &str) -> Result<(), String> {
     if !metadata.is_file() {
         return Err("La ruta no es un archivo".into());
     }
+    // Verificar firma binaria para rechazar archivos renombrados a .pdf sin contenido PDF.
     let mut file = std::fs::File::open(file_path).map_err(|e| e.to_string())?;
     let mut header = [0u8; 5];
     use std::io::Read;
@@ -1271,6 +1899,26 @@ fn validate_imported_pdf_path(path: &str) -> Result<(), String> {
 /// Añade (o refresca) un documento y lo vincula a `folder_id`. Trabaja sobre una
 /// conexión, así que el sync puede meter cientos de archivos en la misma
 /// transacción. `pages` se resuelve fuera (`resolve_pages`).
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `path`: Ruta del archivo en disco.
+/// - `folder_id`: Carpeta destino opcional (`None` mueve el documento a la raíz).
+/// - `pages`: Número de páginas ya resuelto (`0` conserva `last_page` sin acotar).
+///
+/// # Retorno
+/// El `DocumentRecord` persistido tras el upsert y la actualización de vínculos.
+///
+/// # Errores
+/// Propaga errores de `metadata`, consultas SQL o vinculación a `folder_id`.
+///
+/// # Casos
+/// - Usa `INSERT OR IGNORE` seguido de `UPDATE` para preservar IDs, anotaciones
+///   y preferencias de lectura si la ruta ya existía en la base.
+/// - Si `pages > 0`, acota `last_page` al rango ``1..=pages``.
+/// - Si se mueve desde una carpeta a la raíz o es nuevo en la raíz, le asigna
+///   `next_root_position`.
+/// - Al finalizar limpia entradas exactas o ancestras en `ignored_synced_paths`.
 async fn add_file_inner(
     conn: &mut sqlx::SqliteConnection,
     path: &str,
@@ -1297,6 +1945,8 @@ async fn add_file_inner(
             .await
             .map_err(|e| e.to_string())?;
 
+    // Inserta solo si la ruta no existe aún; luego el UPDATE sincroniza
+    // metadatos y reactiva `in_library` preservando id, zoom y anotaciones.
     let insert_result = sqlx::query(
         "INSERT OR IGNORE INTO documents \
          (id, path, title, kind, pages, size_bytes, hash, category_id, last_page, last_zoom, last_opened, in_recent, created_at, view_json, view_state, position) \
@@ -1401,6 +2051,21 @@ async fn add_file_inner(
 /// en SQL en lugar de leer la tabla entera: el `LIKE` es un **superconjunto** de
 /// `starts_with` (no distingue mayúsculas y los comodines del patrón pueden
 /// traer de más) y el descarte exacto se sigue haciendo en Rust.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `file_path`: Ruta del archivo recién añadido o resincronizado.
+///
+/// # Retorno
+/// `Ok(())` una vez eliminadas las entradas coincidentes.
+///
+/// # Errores
+/// Propaga errores SQL al consultar o borrar filas de `ignored_synced_paths`.
+///
+/// # Casos límite
+/// - Si `file_path` no es UTF-8 válido, retorna `Ok(())` sin consultar la tabla.
+/// - Solo elimina directorios ancestro que sigan existiendo como directorio en
+///   disco (`is_dir()`) y sean prefijo real de `file_path`.
 async fn clear_ignored_paths_for_file(
     conn: &mut sqlx::SqliteConnection,
     file_path: &std::path::Path,
@@ -1442,6 +2107,24 @@ async fn clear_ignored_paths_for_file(
     Ok(())
 }
 
+/// Crea una nueva carpeta temporal o sincronizada en la biblioteca.
+///
+/// # Parámetros
+/// - `name`: Nombre visible de la carpeta (se recorta con `trim`).
+/// - `kind`: Tipo de carpeta (`"temp"` o `"synced"`).
+/// - `parent_id`: Carpeta padre opcional (`None` crea una carpeta raíz).
+/// - `path`: Ruta en disco obligatoria cuando `kind` es `"synced"`.
+///
+/// # Retorno
+/// El `FolderRecord` recién insertado.
+///
+/// # Errores
+/// Devuelve error si el nombre está vacío, el tipo es inválido, la ruta
+/// sincronizada no existe o ya está vinculada, o si falla SQLite.
+///
+/// # Casos
+/// - Las carpetas creadas explícitamente por el usuario nacen expandidas
+///   (`expanded = true`), a diferencia de las subcarpetas creadas por el sync.
 #[tauri::command]
 pub async fn add_folder(
     name: String,
@@ -1456,9 +2139,31 @@ pub async fn add_folder(
     Ok(record)
 }
 
+/// Inserta una carpeta en `folders` validando nombre, tipo y unicidad de ruta sincronizada.
+///
 /// `expanded`: el sync crea cientos de subcarpetas de golpe, así que nacen
 /// colapsadas para que el primer pintado del árbol no las abra todas. Las
 /// carpetas que crea el usuario siguen naciendo expandidas.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `name`: Nombre visible de la carpeta.
+/// - `kind`: Tipo lógico (`"temp"` o `"synced"`).
+/// - `parent_id`: Identificador opcional de la carpeta padre.
+/// - `path`: Ruta local en disco (requerida y canonicalizada para `"synced"`).
+/// - `expanded`: Estado inicial de expansión en el árbol.
+///
+/// # Retorno
+/// Registro `FolderRecord` persistido en la tabla `folders`.
+///
+/// # Errores
+/// Devuelve error si la validación falla, la ruta sincronizada ya está
+/// vinculada (comparando rutas canónicas) o falla una consulta SQL.
+///
+/// # Casos
+/// - Al vincular una nueva raíz sincronizada (`kind == "synced"` y
+///   `parent_id.is_none()`), limpia las entradas previas bajo esa ruta en
+///   `ignored_synced_paths`.
 async fn add_folder_inner(
     conn: &mut sqlx::SqliteConnection,
     name: String,
@@ -1542,6 +2247,21 @@ async fn add_folder_inner(
     })
 }
 
+/// Elimina de `ignored_synced_paths` todas las rutas ubicadas bajo `root_path`.
+///
+/// # Parámetros
+/// - `conn`: Conexión o transacción SQLite activa.
+/// - `root_path`: Ruta canónica de la carpeta raíz recién vinculada.
+///
+/// # Retorno
+/// `Ok(())` una vez eliminadas las entradas coincidentes.
+///
+/// # Errores
+/// Propaga errores SQL al consultar o borrar filas en `ignored_synced_paths`.
+///
+/// # Casos límite
+/// - Usa `LIKE` escapado como superconjunto y confirma con `Path::starts_with`
+///   en Rust para evitar falsos positivos por mayúsculas o prefijos parciales.
 async fn clear_ignored_paths_under(
     conn: &mut sqlx::SqliteConnection,
     root_path: &std::path::Path,
@@ -1572,12 +2292,34 @@ async fn clear_ignored_paths_under(
     Ok(())
 }
 
+/// Restaura un documento previamente quitado para que vuelva a aparecer en la raíz.
+///
+/// # Parámetros
+/// - `doc_id`: Identificador del documento en `documents`.
+///
+/// # Retorno
+/// `Ok(())` cuando `in_library` queda en `1` al final de la raíz.
+///
+/// # Errores
+/// Devuelve error si `doc_id` está vacío, no existe en `documents` o falla SQLite.
 #[tauri::command]
 pub async fn restore_document_to_library(doc_id: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     restore_document_to_library_inner(pool, doc_id).await
 }
 
+/// Implementación interna de `restore_document_to_library` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `doc_id`: Identificador del documento a restaurar.
+///
+/// # Retorno
+/// `Ok(())` tras actualizar `in_library = 1` y asignar `next_root_position`.
+///
+/// # Errores
+/// Devuelve error si `doc_id` está vacío o solo contiene espacios, si ninguna
+/// fila fue afectada o si falla la transacción.
 pub(crate) async fn restore_document_to_library_inner(
     pool: &sqlx::SqlitePool,
     doc_id: String,
@@ -1600,6 +2342,17 @@ pub(crate) async fn restore_document_to_library_inner(
     Ok(())
 }
 
+/// Renombra una carpeta existente en la tabla `folders`.
+///
+/// # Parámetros
+/// - `id`: Identificador de la carpeta.
+/// - `name`: Nuevo nombre visible para la carpeta.
+///
+/// # Retorno
+/// `Ok(())` tras ejecutar el `UPDATE`.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de actualización SQL.
 #[tauri::command]
 pub async fn rename_folder(id: String, name: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -1612,6 +2365,17 @@ pub async fn rename_folder(id: String, name: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Persiste el estado expandido/colapsado de una carpeta en el árbol de la UI.
+///
+/// # Parámetros
+/// - `id`: Identificador de la carpeta.
+/// - `expanded`: `true` para expandida, `false` para colapsada.
+///
+/// # Retorno
+/// `Ok(())` tras guardar el valor (`1` o `0`) en SQLite.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de actualización SQL.
 #[tauri::command]
 pub async fn set_folder_expanded(id: String, expanded: bool) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -1628,12 +2392,48 @@ pub async fn set_folder_expanded(id: String, expanded: bool) -> Result<(), Strin
 // Borrado de carpeta con snapshot en papelera
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Elimina una carpeta (y su subárbol) guardando antes un snapshot en papelera.
+///
+/// # Parámetros
+/// - `id`: Identificador de la carpeta a eliminar.
+/// - `delete_contents`: Si es `true`, borra también los documentos exclusivos
+///   del subárbol; si es `false`, los deja en la raíz de la biblioteca.
+///
+/// # Retorno
+/// Lista de IDs de documentos efectivamente eliminados (vacía cuando
+/// `delete_contents` es `false`).
+///
+/// # Errores
+/// Devuelve error si `id` está vacío o si falla cualquier paso de la transacción.
 #[tauri::command]
 pub async fn delete_folder(id: String, delete_contents: bool) -> Result<Vec<String>, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     delete_folder_inner(pool, id, delete_contents).await
 }
 
+/// Implementación transaccional de `delete_folder` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `id`: Identificador de la carpeta raíz del subárbol a eliminar.
+/// - `delete_contents`: Indica si se borran los documentos exclusivos del subárbol.
+///
+/// # Retorno
+/// Vector con los IDs de documentos eliminados de `documents`.
+///
+/// # Errores
+/// Devuelve error si `id` está vacío/en blanco, falla el registro en papelera o
+/// falla alguna sentencia SQL / commit.
+///
+/// # Casos
+/// - Registra siempre en `ignored_synced_paths` las rutas de carpetas `synced`
+///   eliminadas para impedir que el sync las recree.
+/// - Construye el snapshot completo (carpetas por profundidad, vínculos
+///   `folder_docs` y documentos con sus `category_ids`) antes de ejecutar `DELETE`.
+/// - Si `delete_contents` es `false`, reubica los documentos exclusivos al final
+///   de la raíz asignándoles posiciones consecutivas desde `next_root_position`.
+/// - Si `delete_contents` es `true`, marca también como ignorados los paths de
+///   documentos bajo alguna raíz sincronizada eliminada.
 pub(crate) async fn delete_folder_inner(
     pool: &sqlx::SqlitePool,
     id: String,
@@ -1790,6 +2590,8 @@ pub(crate) async fn delete_folder_inner(
         .await?;
     }
 
+    // Cuando no se borran contenidos, los documentos exclusivos quedarán en la
+    // raíz al desaparecer `folder_docs`, así que capturamos sus IDs antes del DELETE.
     let orphaned_document_ids = if delete_contents {
         Vec::new()
     } else {
@@ -1855,6 +2657,16 @@ pub(crate) async fn delete_folder_inner(
 
 /// Documentos que cuelgan exclusivamente del subárbol de `root_id`.
 /// Excluye documentos que también pertenecen a carpetas fuera del subárbol.
+///
+/// # Parámetros
+/// - `executor`: Ejecutor SQLite (pool, conexión o transacción).
+/// - `root_id`: Identificador de la carpeta raíz del subárbol.
+///
+/// # Retorno
+/// Lista de pares `(doc_id, path)` únicos y exclusivos de ese subárbol.
+///
+/// # Errores
+/// Propaga `sqlx::Error` si falla la consulta recursiva.
 async fn documents_in_subtree<'e, E>(
     executor: E,
     root_id: &str,
@@ -1887,6 +2699,18 @@ where
 // Reordenado
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Mueve o reordena un documento dentro de una carpeta o en la raíz de la biblioteca.
+///
+/// # Parámetros
+/// - `doc_id`: Identificador del documento a mover.
+/// - `folder_id`: Carpeta destino, o `None` para ubicarlo en la raíz.
+/// - `position`: Índice destino solicitado (basado en la lista visible actual).
+///
+/// # Retorno
+/// `Ok(())` al confirmar la reordenación en SQLite.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de la transacción de `move_doc_inner`.
 #[tauri::command]
 pub async fn move_doc(
     doc_id: String,
@@ -1897,6 +2721,27 @@ pub async fn move_doc(
     move_doc_inner(pool, doc_id, folder_id, position).await
 }
 
+/// Implementación transaccional de `move_doc` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `doc_id`: Identificador del documento.
+/// - `folder_id`: Carpeta destino (`Some`) o raíz (`None`).
+/// - `position`: Índice destino (acotado automáticamente a los límites válidos).
+///
+/// # Retorno
+/// `Ok(())` una vez actualizadas y compactadas las posiciones.
+///
+/// # Errores
+/// Propaga errores SQL si el documento no existe al leer su posición en raíz o
+/// si falla alguna actualización / commit.
+///
+/// # Casos límite
+/// - Al mover hacia abajo dentro de la **misma** carpeta o dentro de la raíz,
+///   descuenta `1` al índice recibido porque al retirar el elemento los
+///   siguientes se desplazan una posición hacia arriba.
+/// - Acota `position` al rango `0..=cantidad_elementos`.
+/// - Si ya estaba en la raíz y `target == current_position`, evita `UPDATE`s innecesarios.
 pub(crate) async fn move_doc_inner(
     pool: &sqlx::SqlitePool,
     doc_id: String,
@@ -2037,6 +2882,17 @@ pub(crate) async fn move_doc_inner(
     transaction.commit().await.map_err(|e| e.to_string())
 }
 
+/// Compacta las posiciones (`0..N`) de los documentos vinculados a `folder_id`.
+///
+/// # Parámetros
+/// - `transaction`: Transacción SQLite activa.
+/// - `folder_id`: Identificador de la carpeta cuyos vínculos se reindexan.
+///
+/// # Retorno
+/// `Ok(())` al actualizar todas las filas ordenadas por `position ASC, doc_id ASC`.
+///
+/// # Errores
+/// Propaga errores SQL al leer o actualizar `folder_docs`.
 async fn reindex_document_children(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     folder_id: &str,
@@ -2062,6 +2918,17 @@ async fn reindex_document_children(
     Ok(())
 }
 
+/// Compacta las posiciones (`0..N`) de las carpetas hermanas bajo `parent_id`.
+///
+/// # Parámetros
+/// - `transaction`: Transacción SQLite activa.
+/// - `parent_id`: Padre común (`None` para carpetas raíz).
+///
+/// # Retorno
+/// `Ok(())` tras renumerar las filas ordenadas por `position ASC, created_at ASC, id ASC`.
+///
+/// # Errores
+/// Propaga errores SQL al consultar o actualizar `folders`.
 async fn reindex_folder_children(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     parent_id: &Option<String>,
@@ -2088,6 +2955,21 @@ async fn reindex_folder_children(
     Ok(())
 }
 
+/// Mueve o reordena una carpeta dentro de otra carpeta o en la raíz.
+///
+/// # Parámetros
+/// - `folder_id`: Identificador de la carpeta que se mueve.
+/// - `parent_id`: Nueva carpeta padre, o `None` para moverla a la raíz.
+/// - `position`: Índice destino entre las carpetas hermanas.
+/// - `allow_reparent_synced`: Permite anidar una raíz sincronizada bajo otra
+///   carpeta si el usuario confirmó explícitamente desactivar su sincronización.
+///
+/// # Retorno
+/// `Ok(())` cuando la jerarquía y las posiciones quedan actualizadas.
+///
+/// # Errores
+/// Devuelve error si el movimiento introduce un ciclo, intenta mover una raíz
+/// sincronizada sin permiso o falla alguna consulta SQLite.
 #[tauri::command]
 pub async fn move_folder(
     folder_id: String,
@@ -2099,6 +2981,29 @@ pub async fn move_folder(
     move_folder_inner(pool, folder_id, parent_id, position, allow_reparent_synced).await
 }
 
+/// Implementación transaccional de `move_folder` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `folder_id`: Identificador de la carpeta que se desplaza.
+/// - `parent_id`: Padre destino (`None` para la raíz).
+/// - `position`: Posición deseada entre las carpetas hermanas del destino.
+/// - `allow_reparent_synced`: Si es `Some(true)`, autoriza mover una raíz
+///   `synced` bajo otra carpeta (desactivando su sincronización automática).
+///
+/// # Retorno
+/// `Ok(())` tras validar y compactar tanto el padre origen como el destino.
+///
+/// # Errores
+/// Devuelve error si detecta un ciclo en la cadena de padres, si intenta mover
+/// la carpeta dentro de sí misma, si intenta anidar una raíz sincronizada sin
+/// `allow_reparent_synced`, si la carpeta no existe o si falla SQLite.
+///
+/// # Casos
+/// - Usa temporalmente `position = 999999` para sacar la carpeta del orden
+///   anterior antes de reindexar hermanos del padre antiguo y del nuevo.
+/// - Si `old_parent == parent_id` y `old_position < position`, descuenta `1` al
+///   índice destino y lo acota a `0..=siblings.len()`.
 pub async fn move_folder_inner(
     pool: &sqlx::SqlitePool,
     folder_id: String,
@@ -2190,6 +3095,7 @@ pub async fn move_folder_inner(
     .fetch_all(&mut *transaction)
     .await
     .map_err(|e| e.to_string())?;
+    // Insertar el identificador en la nueva posición y renumerar todos los hermanos.
     siblings.insert(
         (target_position as usize).min(siblings.len()),
         folder_id.clone(),
@@ -2206,6 +3112,16 @@ pub async fn move_folder_inner(
     transaction.commit().await.map_err(|e| e.to_string())
 }
 
+/// Elimina definitivamente un registro de la tabla `documents`.
+///
+/// # Parámetros
+/// - `doc_id`: Identificador del documento a borrar.
+///
+/// # Retorno
+/// `Ok(())` tras ejecutar el `DELETE` (idempotente si el registro no existe).
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de ejecución SQL.
 #[tauri::command]
 pub async fn remove_doc(doc_id: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -2217,12 +3133,41 @@ pub async fn remove_doc(doc_id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Quita un documento de la vista de biblioteca guardando un snapshot en papelera.
+///
+/// # Parámetros
+/// - `doc_id`: Identificador del documento a retirar.
+///
+/// # Retorno
+/// `Ok(())` cuando `in_library` pasa a `0` y el vínculo de carpeta se elimina.
+///
+/// # Errores
+/// Devuelve error si `doc_id` está vacío, el documento no existe o falla la transacción.
 #[tauri::command]
 pub async fn remove_from_library(doc_id: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     remove_from_library_inner(pool, doc_id).await
 }
 
+/// Implementación transaccional de `remove_from_library` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `doc_id`: Identificador del documento a quitar de Archivos.
+///
+/// # Retorno
+/// `Ok(())` una vez guardado el snapshot, actualizado `in_library = 0` y
+/// desvinculado de su carpeta.
+///
+/// # Errores
+/// Devuelve error si `doc_id` está vacío, si el documento no se encuentra o si
+/// falla alguna sentencia SQL / commit.
+///
+/// # Casos
+/// - Si el documento estaba en una carpeta con `kind = 'synced'`, añade su ruta
+///   a `ignored_synced_paths` para que el siguiente sync no lo vuelva a importar.
+/// - Desvincula el registro usando `unlink_document_from_folder_at` para evitar
+///   un segundo `SELECT` sobre `folder_docs`.
 pub(crate) async fn remove_from_library_inner(
     pool: &sqlx::SqlitePool,
     doc_id: String,
@@ -2304,6 +3249,22 @@ pub(crate) async fn remove_from_library_inner(
     Ok(())
 }
 
+/// Reemplaza la categoría asignada a un documento en `document_categories`.
+///
+/// # Parámetros
+/// - `doc_id`: Identificador del documento.
+/// - `category_id`: Nueva categoría principal, o `None` para dejarlo sin categoría.
+///
+/// # Retorno
+/// `Ok(())` cuando `document_categories` y la columna heredada
+/// `documents.category_id` quedan sincronizadas.
+///
+/// # Errores
+/// Devuelve error si el documento no existe en `documents` o si falla SQLite.
+///
+/// # Casos
+/// - Actualiza `documents.category_id` con el primer registro restante en
+///   `document_categories` ordenado por `rowid` para mantener compatibilidad.
 #[tauri::command]
 pub async fn assign_category(doc_id: String, category_id: Option<String>) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -2347,6 +3308,13 @@ pub async fn assign_category(doc_id: String, category_id: Option<String>) -> Res
     transaction.commit().await.map_err(|e| e.to_string())
 }
 
+/// Limpia la lista de documentos recientes (`in_recent = 0`, `last_opened = NULL`).
+///
+/// # Retorno
+/// `Ok(())` tras actualizar todos los registros de `documents`.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de ejecución SQL.
 #[tauri::command]
 pub async fn clear_recent_docs() -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -2357,6 +3325,16 @@ pub async fn clear_recent_docs() -> Result<(), String> {
     Ok(())
 }
 
+/// Quita un único documento de la lista de recientes sin borrarlo de la biblioteca.
+///
+/// # Parámetros
+/// - `doc_id`: Identificador del documento.
+///
+/// # Retorno
+/// `Ok(())` si se actualizó la fila del documento.
+///
+/// # Errores
+/// Devuelve error si el documento no existe (`rows_affected() == 0`) o falla SQLite.
 #[tauri::command]
 pub async fn remove_recent_doc(doc_id: String) -> Result<(), String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -2375,6 +3353,18 @@ pub async fn remove_recent_doc(doc_id: String) -> Result<(), String> {
 // Renombrado externo con detección de colisiones
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Actualiza en base de datos las rutas afectadas tras un renombrado externo en disco.
+///
+/// # Parámetros
+/// - `old_path`: Ruta anterior del archivo o directorio.
+/// - `new_path`: Nueva ruta en disco (se canonicaliza si es posible).
+///
+/// # Retorno
+/// `Ok(true)` si se actualizaron registros; `Ok(false)` si la ruta no cambió,
+/// no existe en destino o no había entradas coincidentes en SQLite.
+///
+/// # Errores
+/// Propaga errores de acceso al pool o de `update_paths_after_rename_inner`.
 pub async fn update_paths_after_rename(
     old_path: &std::path::Path,
     new_path: &std::path::Path,
@@ -2384,6 +3374,29 @@ pub async fn update_paths_after_rename(
     update_paths_after_rename_inner(pool, old_path, &normalized_new).await
 }
 
+/// Implementación transaccional de `update_paths_after_rename` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `old_path`: Ruta previa del archivo o carpeta.
+/// - `new_path`: Ruta nueva (ya normalizada/canónica) que debe existir en disco.
+///
+/// # Retorno
+/// `Ok(true)` si al menos un documento, carpeta, estado de sync o ruta ignorada
+/// fue reubicado; `Ok(false)` si no hubo cambios aplicables.
+///
+/// # Errores
+/// Propaga errores SQL ocurridos al consultar, fusionar o actualizar rutas.
+///
+/// # Casos
+/// - Usa `LIKE` escapado como superconjunto y filtra con `rebase_path`
+///   (`Path::strip_prefix`) en Rust para evitar falsos positivos de prefijo.
+/// - Ante colisión de documentos (`new_path` ya existe bajo otro `id`), fusiona
+///   marcadores, comentarios, vínculos de carpeta, categorías y el máximo de
+///   `in_recent`, y luego elimina el duplicado.
+/// - Ante colisión en `folders`, conserva el registro existente y registra aviso.
+/// - Ante colisión en `synced_file_state` o `ignored_synced_paths`, elimina la
+///   fila antigua para evitar violar unicidad.
 pub async fn update_paths_after_rename_inner(
     pool: &sqlx::SqlitePool,
     old_path: &std::path::Path,
@@ -2547,6 +3560,8 @@ pub async fn update_paths_after_rename_inner(
         }
     }
 
+    // Tras los documentos, actualizar carpetas, estado de sync y rutas ignoradas
+    // resolviendo colisiones de clave única sin abortar la transacción.
     for (id, path) in &rebased_folders {
         let name = std::path::Path::new(path)
             .file_name()
@@ -2622,6 +3637,19 @@ pub async fn update_paths_after_rename_inner(
     Ok(true)
 }
 
+/// Sustituye el prefijo `old_path` de `path` por `new_path` a nivel de componentes.
+///
+/// # Parámetros
+/// - `path`: Ruta almacenada candidata a reubicarse.
+/// - `old_path`: Prefijo de directorio o archivo renombrado.
+/// - `new_path`: Nuevo prefijo de destino.
+///
+/// # Retorno
+/// `Some(nueva_ruta)` si `old_path` es prefijo real de `path`, o `None` en caso contrario.
+///
+/// # Casos límite
+/// - Cuando `path == old_path` (sufijo vacío), devuelve `new_path` directamente
+///   en lugar de llamar a `join("")`, que añadiría un separador final.
 fn rebase_path(
     path: &std::path::Path,
     old_path: &std::path::Path,
@@ -2635,6 +3663,14 @@ fn rebase_path(
     Some(new_path.join(suffix))
 }
 
+/// Comprueba si `path` coincide con o desciende de alguna ruta ignorada.
+///
+/// # Parámetros
+/// - `path`: Ruta a evaluar.
+/// - `ignored_paths`: Lista de rutas excluidas almacenadas en `ignored_synced_paths`.
+///
+/// # Retorno
+/// `true` si algún elemento de `ignored_paths` es prefijo por componentes de `path`.
 fn is_ignored_path(path: &std::path::Path, ignored_paths: &[std::path::PathBuf]) -> bool {
     ignored_paths
         .iter()
@@ -2647,7 +3683,24 @@ type FolderContents = (
     std::collections::HashMap<String, Vec<String>>,
 );
 
+/// Recorre recursivamente una carpeta devolviendo subdirectorios y archivos PDF agrupados.
+///
+/// # Parámetros
+/// - `folder`: Ruta del directorio raíz a inspeccionar.
+///
+/// # Retorno
+/// Tupla `(directories, files_by_directory)` con `folder` incluido como primer directorio.
+///
+/// # Errores
+/// Devuelve `std::io::Error` (`NotFound`) si `folder` no es un directorio, o
+/// cualquier error de E/S al leer entradas con `std::fs::read_dir`.
+///
+/// # Casos límite
+/// - Solo incluye archivos regulares (`file_type.is_file()`) cuya extensión sea
+///   `.pdf` (comparación insensible a mayúsculas).
+/// - Usa `entry.file_type()` para no seguir symlinks de directorio indefinidamente.
 fn collect_folder_contents(folder: &std::path::Path) -> std::io::Result<FolderContents> {
+    /// Recorre recursivamente un directorio acumulando subdirectorios y rutas PDF.
     fn visit(
         dir: &std::path::Path,
         directories: &mut Vec<std::path::PathBuf>,
@@ -2691,23 +3744,35 @@ fn collect_folder_contents(folder: &std::path::Path) -> std::io::Result<FolderCo
 // Export / Import
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Carga útil JSON completa generada al exportar la biblioteca.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPayload {
+    /// Versión del esquema de exportación (`EXPORT_VERSION`).
     pub version: u32,
+    /// Marca de tiempo de exportación en milisegundos desde `UNIX_EPOCH`.
     pub exported_at: i64,
+    /// Categorías configuradas en la biblioteca.
     pub categories: Vec<ExportCategory>,
+    /// Carpetas temporales y sincronizadas.
     pub folders: Vec<ExportFolder>,
+    /// Documentos registrados junto con metadatos y preferencias de lectura.
     pub documents: Vec<ExportDocument>,
+    /// Vínculos y posiciones entre carpetas y documentos.
     pub folder_docs: Vec<ExportFolderDoc>,
+    /// Marcadores guardados por documento.
     pub bookmarks: Vec<ExportBookmark>,
+    /// Comentarios o notas asociadas a documentos y páginas.
     pub comments: Vec<ExportComment>,
+    /// Rutas ignoradas de carpetas sincronizadas (compatibilidad con v1+).
     #[serde(default)]
     pub ignored_synced_paths: Vec<String>,
+    /// Caché de estado de archivos sincronizados para evitar re-escaneos innecesarios.
     #[serde(default)]
     pub synced_file_state: Vec<ExportSyncedFileState>,
 }
 
+/// Estado serializable de un archivo sincronizado dentro del archivo de exportación.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSyncedFileState {
@@ -2721,6 +3786,7 @@ pub struct ExportSyncedFileState {
     pub inode: Option<i64>,
 }
 
+/// Categoría serializable dentro de `ExportPayload`.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportCategory {
@@ -2730,6 +3796,7 @@ pub struct ExportCategory {
     pub position: i64,
 }
 
+/// Carpeta serializable dentro de `ExportPayload`.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportFolder {
@@ -2743,6 +3810,7 @@ pub struct ExportFolder {
     pub created_at: i64,
 }
 
+/// Documento serializable dentro de `ExportPayload`.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportDocument {
@@ -2777,10 +3845,15 @@ pub struct ExportDocument {
     pub view_state: Option<serde_json::Value>,
 }
 
+/// Valor por defecto para `ExportDocument::kind` al deserializar exportaciones antiguas.
+///
+/// # Retorno
+/// La cadena `"pdf"`.
 fn default_kind() -> String {
     "pdf".to_string()
 }
 
+/// Vínculo serializable entre carpeta y documento (`folder_docs`).
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportFolderDoc {
@@ -2789,6 +3862,7 @@ pub struct ExportFolderDoc {
     pub position: i64,
 }
 
+/// Marcador serializable dentro de `ExportPayload`.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportBookmark {
@@ -2799,6 +3873,7 @@ pub struct ExportBookmark {
     pub created_at: i64,
 }
 
+/// Comentario o nota serializable dentro de `ExportPayload`.
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportComment {
@@ -2809,10 +3884,13 @@ pub struct ExportComment {
     pub created_at: i64,
 }
 
+/// Resumen estadístico devuelto al finalizar una importación de biblioteca.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSummary {
+    /// Registros nuevos insertados (o categorías actualizadas por upsert).
     pub inserted: usize,
+    /// Registros existentes reutilizados o relaciones omitidas por inconsistencia.
     pub skipped: usize,
 }
 
@@ -2821,12 +3899,35 @@ pub struct ImportSummary {
 /// formatos anteriores.
 const EXPORT_VERSION: u32 = 4;
 
+/// Exporta la totalidad de la biblioteca a una cadena JSON formateada.
+///
+/// # Retorno
+/// Documento JSON (`ExportPayload`) listo para guardarse o respaldarse.
+///
+/// # Errores
+/// Propaga errores de acceso al pool, consultas SQL o serialización `serde_json`.
 #[tauri::command]
 pub async fn export_library() -> Result<String, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     export_library_inner(pool).await
 }
 
+/// Implementación interna de `export_library` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+///
+/// # Retorno
+/// JSON indentado con todas las tablas exportables y `EXPORT_VERSION`.
+///
+/// # Errores
+/// Propaga errores SQL al leer cada tabla o errores de serialización JSON.
+///
+/// # Casos
+/// - Incluye `category_ids` como arreglo JSON mediante `json_group_array`
+///   manteniendo además `category_id` para compatibilidad con esquemas previos.
+/// - Exporta `ignored_synced_paths` y `synced_file_state` ordenados por `path`
+///   para que la salida sea determinista.
 async fn export_library_inner(pool: &sqlx::SqlitePool) -> Result<String, String> {
     let categories: Vec<ExportCategory> =
         sqlx::query_as("SELECT id, name, color, position FROM categories ORDER BY position ASC")
@@ -2906,15 +4007,25 @@ async fn export_library_inner(pool: &sqlx::SqlitePool) -> Result<String, String>
 /// Diagnóstico de un conjunto de carpetas que no se pudieron ordenar.
 /// Separa las causas para que el mensaje al usuario sea accionable.
 struct TopologyError {
+    /// Carpetas cuyo `parent_id` no existe en el payload: `(id, name, parent_id)`.
     missing_parents: Vec<(String, String, String)>,
+    /// Carpetas involucradas en algún ciclo de herencia: `(id, name)`.
     cycles: Vec<(String, String)>,
 }
 
 impl TopologyError {
+    /// Indica si no se detectaron padres faltantes ni ciclos.
+    ///
+    /// # Retorno
+    /// `true` cuando ambas listas de error están vacías.
     fn is_empty(&self) -> bool {
         self.missing_parents.is_empty() && self.cycles.is_empty()
     }
 
+    /// Formatea el diagnóstico en un mensaje legible para mostrar al usuario.
+    ///
+    /// # Retorno
+    /// Texto en español describiendo cada carpeta huérfana y/o en ciclo.
     fn render(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
 
@@ -2943,6 +4054,18 @@ impl TopologyError {
     }
 }
 
+/// Analiza la integridad del grafo de carpetas antes de importarlo.
+///
+/// # Parámetros
+/// - `folders`: Lista de carpetas deserializadas desde `ExportPayload`.
+///
+/// # Retorno
+/// Estructura `TopologyError` con padres inexistentes y ciclos detectados.
+///
+/// # Casos límite
+/// - Las carpetas que ya reportan padre inexistente se excluyen del chequeo de
+///   ciclos para evitar diagnósticos redundantes.
+/// - Ordena y deduplica `cycles` para producir mensajes estables.
 fn analyze_topology(folders: &[ExportFolder]) -> TopologyError {
     use std::collections::{HashMap, HashSet};
 
@@ -2997,6 +4120,17 @@ fn analyze_topology(folders: &[ExportFolder]) -> TopologyError {
 /// Ordena carpetas por profundidad para que un padre siempre se inserte antes
 /// que sus hijos. Devuelve error si alguna carpeta tiene un padre inexistente
 /// o si el grafo forma un ciclo.
+///
+/// # Parámetros
+/// - `folders`: Lista de carpetas a ordenar.
+///
+/// # Retorno
+/// Vector de referencias a `ExportFolder` en orden topológico (algoritmo de Kahn).
+///
+/// # Errores
+/// Devuelve el mensaje renderizado por `TopologyError::render` si la jerarquía
+/// es inválida, o un error interno si tras el recorrido quedara alguna carpeta
+/// sin procesar.
 fn topological_sort_folders(folders: &[ExportFolder]) -> Result<Vec<&ExportFolder>, String> {
     let topology = analyze_topology(folders);
     if !topology.is_empty() {
@@ -3041,12 +4175,48 @@ fn topological_sort_folders(folders: &[ExportFolder]) -> Result<Vec<&ExportFolde
     Ok(ordered)
 }
 
+/// Importa una biblioteca desde una cadena JSON en modo `"merge"` o `"replace"`.
+///
+/// # Parámetros
+/// - `json`: Contenido JSON de un `ExportPayload`.
+/// - `mode`: `"replace"` borra la biblioteca actual antes de importar; cualquier
+///   otro valor fusiona con los datos existentes.
+///
+/// # Retorno
+/// `ImportSummary` con los contadores de elementos insertados y omitidos.
+///
+/// # Errores
+/// Propaga errores de acceso al pool, JSON inválido, versión no soportada,
+/// topología inválida o fallos SQLite.
 #[tauri::command]
 pub async fn import_library(json: String, mode: String) -> Result<ImportSummary, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
     import_library_inner(pool, json, mode).await
 }
 
+/// Implementación transaccional de `import_library` sobre un `SqlitePool` explícito.
+///
+/// # Parámetros
+/// - `pool`: Pool SQLite de la biblioteca.
+/// - `json`: Cadena JSON con la carga `ExportPayload`.
+/// - `mode`: `"replace"` para reemplazo total o `"merge"` para fusión.
+///
+/// # Retorno
+/// `ImportSummary` indicando elementos `inserted` y `skipped`.
+///
+/// # Errores
+/// Devuelve error si el JSON no deserializa, si `payload.version > EXPORT_VERSION`,
+/// si la jerarquía de carpetas contiene ciclos o padres faltantes, o si falla
+/// alguna sentencia SQL / commit.
+///
+/// # Casos
+/// - En modo `"replace"`, limpia todas las tablas en orden seguro e inserta una
+///   categoría `"General"` por defecto si el payload no incluye categorías.
+/// - Remapea IDs de carpetas y documentos cuando ya existe una fila con la
+///   misma ruta en modo fusión.
+/// - Ignora relaciones documento-categoría cuya categoría no exista (compatible
+///   con exportaciones antiguas).
+/// - Al finalizar renormaliza las posiciones (`0..N`) de los documentos en la raíz.
 async fn import_library_inner(
     pool: &sqlx::SqlitePool,
     json: String,
@@ -3122,6 +4292,8 @@ async fn import_library_inner(
         }
     }
 
+    // Reutilizar el ID existente por coincidencia de id o ruta evita duplicar
+    // carpetas sincronizadas al fusionar dos bibliotecas.
     for folder in ordered_folders {
         let stored_id: Option<String> = sqlx::query_scalar(
             "SELECT id FROM folders WHERE id = ? OR (path IS NOT NULL AND path = ?)",
@@ -3183,6 +4355,8 @@ async fn import_library_inner(
         folder_ids.insert(folder.id.clone(), stored_id);
     }
 
+    // Remapear también documentos por id o path y mantener sincronizadas las
+    // asignaciones en `document_categories` y la columna heredada `category_id`.
     for doc in &payload.documents {
         let stored_id: Option<String> =
             sqlx::query_scalar("SELECT id FROM documents WHERE id = ? OR path = ?")
@@ -3455,6 +4629,17 @@ async fn import_library_inner(
 ///
 /// Devuelve la ruta escrita, o `None` si el usuario cancela el diálogo.
 /// El acceso a disco se queda en Rust: la webview no recibe permisos de `fs`.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri para abrir el diálogo nativo.
+///
+/// # Retorno
+/// `Ok(Some(ruta))` si el archivo se escribió correctamente, o `Ok(None)` si el
+/// usuario canceló el selector.
+///
+/// # Errores
+/// Devuelve error si falla la exportación JSON, la apertura del diálogo en
+/// `spawn_blocking`, la conversión de ruta o la escritura en disco.
 #[tauri::command]
 pub async fn export_library_to_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let json = export_library().await?;
@@ -3480,6 +4665,18 @@ pub async fn export_library_to_file(app: tauri::AppHandle) -> Result<Option<Stri
 /// Importa una biblioteca desde un archivo elegido por el usuario.
 ///
 /// `mode` es `"merge"` o `"replace"`. Devuelve `None` si el usuario cancela.
+///
+/// # Parámetros
+/// - `app`: Manejador de la aplicación Tauri para abrir el diálogo nativo.
+/// - `mode`: Estrategia de importación (`"merge"` o `"replace"`).
+///
+/// # Retorno
+/// `Ok(Some(summary))` tras importar el JSON seleccionado, o `Ok(None)` si el
+/// usuario canceló el diálogo.
+///
+/// # Errores
+/// Devuelve error si falla el diálogo en `spawn_blocking`, la conversión de ruta,
+/// la lectura del archivo o la validación/importación en `import_library`.
 #[tauri::command]
 pub async fn import_library_from_file(
     app: tauri::AppHandle,
@@ -3631,13 +4828,14 @@ mod add_folder_tests {
     async fn linking_a_root_only_clears_the_ignored_paths_under_it() {
         let pool = test_pool().await;
 
-        let tmp = std::env::temp_dir().join(format!(
+        let raw_tmp = std::env::temp_dir().join(format!(
             "ioun-ignore-scope-{}",
             uuid::Uuid::new_v4().simple()
         ));
+        std::fs::create_dir_all(raw_tmp.join("lib/sub")).unwrap();
+        std::fs::create_dir_all(raw_tmp.join("library")).unwrap();
+        let tmp = std::fs::canonicalize(&raw_tmp).unwrap_or(raw_tmp);
         let root = tmp.join("lib");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::create_dir_all(tmp.join("library")).unwrap();
         for path in [
             root.join("sub/interno.pdf"),
             tmp.join("library/externo.pdf"),

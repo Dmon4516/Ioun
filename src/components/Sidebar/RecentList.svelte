@@ -1,4 +1,11 @@
 <script lang="ts">
+  /**
+   * Lista de documentos recientes fuera de la biblioteca y sin pestaña abierta.
+   *
+   * Ordena los elementos por fecha de última apertura descendente, respeta el límite
+   * configurado en `settings.maxRecentDocs` y permite reabrir cada documento mediante
+   * el callback `onOpen` o quitarlo individualmente del historial de recientes.
+   */
   import { documents } from "$lib/stores/documents.svelte";
   import { settings } from "$lib/stores/settings.svelte";
   import { displayTitle, pathSummary } from "$lib/utils/format";
@@ -9,6 +16,8 @@
 
   let { onOpen }: { onOpen: (docId: string) => void } = $props();
 
+  // Documentos recientes visibles: excluye los que ya pertenecen a la biblioteca o
+  // tienen una pestaña abierta, ordena del más reciente al más antiguo y aplica el límite.
   const recentDocs = $derived(
     [...documents.items.values()]
     .filter((d) =>
@@ -21,11 +30,23 @@
       .slice(0, settings.maxRecentDocs),
   );
 
+  /**
+   * Quita un documento del historial de recientes en el backend y en el store local.
+   *
+   * @param docId Identificador del documento a retirar de recientes.
+   * @returns Promesa resuelta una vez completada la llamada IPC y actualizado el store.
+   *
+   * Casos contemplados / límite:
+   * - Solo muta `documents.items` tras confirmar `removeRecentDoc(docId)` en backend.
+   * - Si el documento ya no existe en memoria al volver del IPC, omite la actualización local.
+   * - Ante error registra el detalle en consola y muestra una notificación al usuario.
+   */
   async function removeRecent(docId: string): Promise<void> {
     try {
       await removeRecentDoc(docId);
       const doc = documents.items.get(docId);
       if (doc) {
+        // Crea un nuevo objeto para disparar la reactividad del Map en Svelte 5.
         documents.items.set(docId, {
           ...doc,
           inRecent: false,

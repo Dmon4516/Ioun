@@ -1,4 +1,10 @@
 <script lang="ts">
+  /**
+   * @module ThemeSection
+   * Sección de configuración dedicada a seleccionar el modo de tema (claro, oscuro
+   * o sistema) y personalizar o restaurar los tokens de color de interfaz, texto y
+   * estados correspondientes al tema que se está editando actualmente.
+   */
   import {
     settings,
     COLOR_DEFS,
@@ -14,20 +20,40 @@
   const themeMode = $derived(settings.themeMode);
   const editTheme = $derived(currentEditTheme());
 
+  /**
+   * Devuelve el identificador de icono correspondiente a cada modo de tema.
+   *
+   * @param mode Modo de tema seleccionado (`"light"`, `"dark"` o `"system"`).
+   * @returns Nombre del icono (`"sun"`, `"moon"` o `"monitor"`).
+   */
   function modeIcon(mode: "light" | "dark" | "system") {
     return mode === "light" ? "sun" : mode === "dark" ? "moon" : "monitor";
   }
 
+  // Separa las definiciones de tokens por categoría visual para renderizar tres rejillas.
   const interfaceDefs = $derived(COLOR_DEFS.filter((d) => d.group === "interface"));
   const textDefs = $derived(COLOR_DEFS.filter((d) => d.group === "text"));
   const stateDefs = $derived(COLOR_DEFS.filter((d) => d.group === "state"));
 
+  /**
+   * Resuelve el color efectivo de una definición para el tema actualmente en edición.
+   *
+   * @param def Definición del token de color proveniente de `COLOR_DEFS`.
+   * @returns Color hexadecimal personalizado si existe override; si no, el valor base
+   *   del tema claro u oscuro.
+   */
   function currentValue(def: (typeof COLOR_DEFS)[number]): string {
     const custom = settings.colors[editTheme][def.key];
     if (custom) return custom;
     return editTheme === "dark" ? def.dark : def.light;
   }
 
+  /**
+   * Aplica y persiste un override de color para el tema actualmente en edición.
+   *
+   * @param def Definición del token de color modificado.
+   * @param value Nuevo color hexadecimal emitido por el input nativo de color.
+   */
   function onChange(def: (typeof COLOR_DEFS)[number], value: string): void {
     setColorOverride(editTheme, def.key as keyof ColorOverrides, value);
   }

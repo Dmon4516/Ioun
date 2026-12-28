@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * Selector flotante de categorías para un documento de la barra lateral.
+   *
+   * Se renderiza en un portal sobre el documento con foco atrapado (`focusTrap`)
+   * y cierre automático al hacer clic fuera o pulsar `Escape`. Permite alternar
+   * múltiples categorías o limpiar todas las asignaciones mediante la opción
+   * `"Sin organizar"` con actualización optimista y reversión en caso de error.
+   */
   import {
     documents,
     toggleDocCategory,
@@ -19,9 +27,13 @@
   let posX = $state(0);
   let posY = $state(0);
 
+  // Documento objetivo y conjunto reactivo de categorías asignadas para marcar
+  // la selección actual en O(1).
   const doc = $derived(documents.items.get(docId) ?? null);
   const current = $derived(new Set(doc?.categoryIds ?? []));
 
+  // Enfoca el menú al montarse y restringe su posición dentro del viewport
+  // respetando un margen mínimo de 8 px respecto a cada borde.
   $effect(() => {
     if (!el) return;
     el.focus();
@@ -32,12 +44,27 @@
     posY = Math.min(Math.max(8, y), maxY);
   });
 
+  /**
+   * Aplica la selección de una categoría o elimina todas las asignaciones del documento.
+   *
+   * @param id Identificador de la categoría a alternar, o `"none"` para dejar el documento sin organizar.
+   * @returns Promesa resuelta cuando finaliza la sincronización con el store y el backend.
+   *
+   * Casos contemplados / límite:
+   * - Si el documento ya no existe en `documents.items`, cierra el selector sin invocar IPC.
+   * - Con `id === "none"`, aplica limpieza optimista de `categoryIds`, invoca
+   *   `clearDocumentCategories` y cierra el menú al confirmar; si falla, restaura
+   *   los identificadores previos y muestra una notificación de error.
+   * - Para una categoría concreta, delega en `toggleDocCategory` manteniendo el menú
+   *   abierto para permitir selección múltiple; ante fallo registra el error y avisa al usuario.
+   */
   async function choose(id: string): Promise<void> {
     if (!doc) {
       onClose();
       return;
     }
     if (id === "none") {
+      // Actualización optimista con copia de respaldo para poder revertir si el IPC falla.
       const previousIds = [...doc.categoryIds];
       upsertDocument({ ...doc, categoryIds: [] });
       try {
@@ -45,6 +72,7 @@
         showToast("Documento sin categorías.");
         onClose();
       } catch (error) {
+        // Reversión del estado local ante error de persistencia.
         upsertDocument({ ...doc, categoryIds: previousIds });
         console.error("[sidebar] No se pudieron quitar las categorías", error);
         showToast("No se pudieron quitar las categorías.");

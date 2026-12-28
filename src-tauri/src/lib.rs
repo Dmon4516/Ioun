@@ -1,3 +1,11 @@
+//! Raíz de la librería del backend Tauri de Ioun.
+//!
+//! Configura e inicia el runtime de escritorio: registra plugins, el protocolo
+//! personalizado `ioun-pdf`, la inicialización de la base de datos SQLite, la
+//! vigilancia de archivos en disco, el respaldo periódico de sincronización, la
+//! cola de archivos abiertos externamente y todos los comandos IPC expuestos al
+//! frontend.
+
 mod commands;
 mod db;
 mod fs_watcher;
@@ -9,12 +17,26 @@ use std::sync::{
 };
 use tauri::{Emitter, Manager};
 
+/// Búfer sincronizado para archivos PDF solicitados antes de que el frontend
+/// esté listo para recibir eventos `open-file-external`.
+///
+/// Mientras `ready` es `false`, las rutas entrantes (argumentos de CLI,
+/// segunda instancia o eventos `Opened` del sistema operativo) se encolan en
+/// `buffer`. Cuando el frontend invoca `drain_pending_external_files`, `ready`
+/// pasa a `true` y las aperturas posteriores se emiten directamente.
 struct ExternalFiles {
+    /// Cola de rutas pendientes acumuladas antes de que la interfaz termine de montar.
     buffer: Mutex<Vec<String>>,
+    /// Indica si el frontend ya drenó la cola y escucha `open-file-external`.
     ready: AtomicBool,
 }
 
 impl ExternalFiles {
+    /// Crea un nuevo estado `ExternalFiles` vacío y marcado como no listo.
+    ///
+    /// # Retorno
+    ///
+    /// Una instancia con `buffer` vacío y `ready` en `false`.
     fn new() -> Self {
         Self {
             buffer: Mutex::new(Vec::new()),
@@ -22,7 +44,28 @@ impl ExternalFiles {
         }
     }
 
+    /// Registra o emite inmediatamente la apertura externa de un documento.
+    ///
+    /// Si el frontend ya llamó a `drain_pending_external_files`, emite el
+    /// evento `open-file-external` fuera del lock del mutex para evitar
+    /// interbloqueos con listeners síncronos. En caso contrario, agrega `path`
+    /// al búfer pendiente.
+    ///
+    /// # Parámetros
+    ///
+    /// - `app`: identificador de la aplicación Tauri usado para emitir eventos.
+    /// - `path`: ruta local del archivo PDF que se desea abrir.
+    ///
+    /// # Casos límite
+    ///
+    /// - La lectura de `ready` ocurre bajo el mismo mutex que `drain_and_ready`
+    ///   modifica, evitando perder una ruta entre el drenado y la emisión.
+    /// - Los errores de emisión del evento se descartan silenciosamente porque
+    ///   el frontend podría estar cerrándose.
+    /// - Si el mutex está envenenado, `unwrap` provoca un pánico controlado.
     fn on_open(&self, app: &tauri::AppHandle, path: String) {
+        // Decide bajo el lock si se emite de inmediato o se encola para evitar carreras
+        // con `drain_and_ready`.
         let send_now = {
             let mut buffer = self.buffer.lock().unwrap();
             if self.ready.load(Ordering::SeqCst) {
@@ -32,11 +75,24 @@ impl ExternalFiles {
                 false
             }
         };
+        // Se emite fuera del lock para no mantener retenido el mutex durante IPC.
         if send_now {
             let _ = app.emit("open-file-external", path);
         }
     }
 
+    /// Marca el frontend como listo y vacía de forma atómica las rutas en cola.
+    ///
+    /// # Retorno
+    ///
+    /// Vector con todas las rutas acumuladas antes de esta llamada, en orden
+    /// de llegada.
+    ///
+    /// # Casos límite
+    ///
+    /// - Llamadas posteriores devuelven un vector vacío y mantienen `ready` en
+    ///   `true`.
+    /// - Si el mutex está envenenado, `unwrap` provoca un pánico.
     fn drain_and_ready(&self) -> Vec<String> {
         let mut buffer = self.buffer.lock().unwrap();
         self.ready.store(true, Ordering::SeqCst);
@@ -44,6 +100,24 @@ impl ExternalFiles {
     }
 }
 
+/// Comprueba si una ruta corresponde a un formato de documento soportado por
+/// la aplicación (actualmente solo PDF).
+///
+/// La comparación de extensión no distingue entre mayúsculas y minúsculas
+/// usando reglas ASCII.
+///
+/// # Parámetros
+///
+/// - `path`: ruta del archivo a evaluar.
+///
+/// # Retorno
+///
+/// `true` si la extensión es `pdf` en cualquier combinación de mayúsculas o
+/// minúsculas; `false` en caso contrario.
+///
+/// # Casos límite
+///
+/// - Rutas vacías, sin extensión o con extensión no UTF-8 devuelven `false`.
 fn is_supported_document(path: &str) -> bool {
     matches!(
         std::path::Path::new(path)
@@ -55,18 +129,64 @@ fn is_supported_document(path: &str) -> bool {
     )
 }
 
+/// Entrega al frontend los archivos externos pendientes y habilita la emisión
+/// en tiempo real de futuras aperturas.
+///
+/// # Parámetros
+///
+/// - `app`: identificador de la aplicación Tauri del que se obtiene el estado
+///   gestionado `ExternalFiles`.
+///
+/// # Retorno
+///
+/// Lista de rutas PDF que llegaron antes de que la interfaz terminara de
+/// inicializarse.
+///
+/// # Errores
+///
+/// Actualmente no genera errores propios; la firma devuelve `Result` para
+/// mantener uniformidad con los demás comandos Tauri.
+///
+/// # Casos límite
+///
+/// - Si no había archivos pendientes o el comando se invoca más de una vez,
+///   devuelve un vector vacío.
 #[tauri::command]
 async fn drain_pending_external_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     Ok(app.state::<ExternalFiles>().drain_and_ready())
 }
 
+/// Construye, configura y ejecuta la aplicación Tauri de Ioun.
+///
+/// Registra los plugins de instancia única, almacén, diálogos nativos,
+/// información de sistema operativo y persistencia de estado de ventana; monta
+/// el protocolo asíncrono `ioun-pdf`; inicializa la base de datos y la
+/// vigilancia de archivos con un poll periódico de respaldo de 30 segundos; y
+/// conecta todos los comandos IPC.
+///
+/// # Casos límite
+///
+/// - Argumentos de línea de comandos que empiezan con `-` (flags) se ignoran
+///   al buscar PDFs externos.
+/// - En compilaciones release (`not(debug_assertions)`), el comando
+///   `commands::diagnostics::get_process_rss` no se registra.
+/// - Si falla la inicialización de la base de datos, se emite el evento
+///   `db-init-failed` al frontend y no se inician ni el watcher ni el poll
+///   periódico para evitar fallos en cascada.
+/// - Si falla el inicio de `fs_watcher`, la aplicación continúa operativa y
+///   emite `watcher-init-failed`.
+/// - Los eventos `tauri::RunEvent::Opened` solo se procesan en macOS e iOS.
+/// - Si la construcción del contexto Tauri falla, `expect` detiene el arranque.
 pub fn run() {
     tauri::Builder::default()
         .manage(ExternalFiles::new())
+        // Asegura una sola instancia de escritorio: enfoca la ventana existente y
+        // reenvía cualquier ruta PDF recibida en la segunda invocación.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_focus();
             }
+            // Omite `argv[0]` (ruta del ejecutable) y descarta opciones/flags.
             for arg in argv.iter().skip(1) {
                 if arg.starts_with('-') {
                     continue;
@@ -80,12 +200,14 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        // Despacha peticiones de `ioun-pdf://` en tareas asíncronas para no bloquear el hilo UI.
         .register_asynchronous_uri_scheme_protocol("ioun-pdf", |_app, request, responder| {
             tauri::async_runtime::spawn(async move {
                 responder.respond(pdf_protocol::handle(request).await);
             });
         })
         .setup(|app| {
+            // Procesa rutas PDF recibidas como argumentos en el arranque inicial.
             let args_handle = app.handle();
             for arg in std::env::args().skip(1) {
                 if arg.starts_with('-') {
@@ -115,6 +237,8 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let mut interval =
                                 tokio::time::interval(std::time::Duration::from_secs(30));
+                            // Consume el primer tick inmediato para esperar 30 s reales
+                            // antes de la primera resincronización periódica.
                             interval.tick().await;
                             loop {
                                 interval.tick().await;
@@ -123,6 +247,8 @@ pub fn run() {
                                         "[ioun] No se pudieron actualizar las rutas vigiladas: {error}"
                                     );
                                 }
+                                // Solo emite `library-changed` cuando la sincronización
+                                // detecta cambios efectivos.
                                 match commands::library::sync_synced_folders_throttled(&sync_handle).await
                                 {
                                     Ok(true) => {

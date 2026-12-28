@@ -1,4 +1,11 @@
 <script lang="ts">
+  /**
+   * Paleta flotante de búsqueda rápida y comandos (`Cmd/Ctrl+K` o `/`).
+   *
+   * Permite buscar documentos en la biblioteca (usando un índice cacheado por huella de
+   * metadatos), ejecutar acciones de navegación/zoom/vista, y saltar directamente a un
+   * número de página cuando la consulta es puramente numérica.
+   */
   import type { DocumentRecord } from "$lib/types";
   import { ui } from "$lib/stores/ui.svelte";
   import { documents, updateDocView } from "$lib/stores/documents.svelte";
@@ -22,6 +29,7 @@
   import { focusOnMount, focusTrap, scrollbar } from "$lib/actions";
   import { showToast } from "$lib/stores/toast.svelte";
 
+  /** Entrada seleccionable dentro de la lista de resultados (documento o acción). */
   interface Item {
     kind: "doc" | "action";
     label: string;
@@ -36,11 +44,23 @@
   let index = $state(0);
   let debounceTimer = 0;
 
+  /**
+   * Persiste un ajuste de vista (`pagesPerRow` o `continuousScroll`) sobre el documento activo,
+   * o sobre la configuración global si no hay documento abierto.
+   *
+   * @param patch Subconjunto de propiedades de vista a actualizar.
+   * @returns Promesa resuelta al persistir el cambio o tras gestionar el error.
+   *
+   * Casos contemplados:
+   * - Sin pestaña o documento activo, aplica el cambio como preferencia global con `updateSettings`.
+   * - Si falla `updateDocView`, registra el error en consola y notifica al usuario mediante `showToast`.
+   */
   async function updateActiveDocumentView(
     patch: { pagesPerRow?: 1 | 2 | 3 | 4; continuousScroll?: boolean },
   ): Promise<void> {
     const tab = getActiveTab();
     const doc = tab ? documents.items.get(tab.docId) : undefined;
+    // Respaldo global cuando no hay documento activo en el visor.
     if (!doc) {
       if (patch.pagesPerRow !== undefined) updateSettings("pagesPerRow", patch.pagesPerRow);
       if (patch.continuousScroll !== undefined) {
@@ -56,10 +76,25 @@
     }
   }
 
+  /**
+   * Configura el número de páginas por fila en la vista activa (o por defecto).
+   *
+   * @param pagesPerRow Cantidad de páginas visibles simultáneamente por fila (`1` a `4`).
+   * @returns Nada (`void`).
+   */
   function setPagesPerRow(pagesPerRow: 1 | 2 | 3 | 4): void {
     void updateActiveDocumentView({ pagesPerRow });
   }
 
+  /**
+   * Invierte la preferencia de scroll continuo para el documento activo (o la global si no hay ninguno).
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si el documento no tiene un override explícito (`doc.view.continuousScroll`), toma
+   *   `settings.continuousScroll` como valor base antes de negarlo.
+   */
   function toggleContinuousScroll(): void {
     const tab = getActiveTab();
     const doc = tab ? documents.items.get(tab.docId) : undefined;
@@ -69,6 +104,17 @@
     void updateActiveDocumentView({ continuousScroll: !current });
   }
 
+  /**
+   * Desplaza suavemente el contenedor `#viewerArea` un paso fino o de pantalla.
+   *
+   * @param direction Sentido del desplazamiento: `1` abajo, `-1` arriba.
+   * @param fine Si es `true` utiliza `SCROLL_STEP_FINE`; en caso contrario `SCROLL_STEP_PAGE`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si `#viewerArea` no está presente en el DOM, retorna sin hacer nada.
+   * - Garantiza un desplazamiento mínimo (`minPx`) cuando la ventana es muy baja.
+   */
   function scrollViewer(direction: 1 | -1, fine: boolean): void {
     const area = document.getElementById("viewerArea");
     if (!area) return;
@@ -77,6 +123,16 @@
     area.scrollBy({ top: direction * step, behavior: "smooth" });
   }
 
+  /**
+   * Navega a una página concreta, a la primera o a la última del documento activo.
+   *
+   * @param target Número de página deseado, `"first"` o `"last"`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Sin pestaña o documento activo, no realiza ningún cambio.
+   * - Si `doc.pages <= 0`, deja abierta la cota superior para no bloquear saltos durante carga.
+   */
   function goToPage(target: number | "first" | "last"): void {
     const tab = getActiveTab();
     if (!tab) return;
@@ -89,6 +145,15 @@
     requestScrollToPage(clamped, true);
   }
 
+  /**
+   * Escala el zoom de la pestaña activa por un factor multiplicativo manteniendo el centro.
+   *
+   * @param factor Factor de escala (p. ej. `1.15` o `1 / 1.15`).
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si no hay pestaña activa, retorna sin efectos.
+   */
   function zoomBy(factor: number): void {
     const tab = getActiveTab();
     if (!tab) return;
@@ -97,7 +162,7 @@
 
   /**
    * Caché del texto buscable de cada documento. Se descarta solo cuando cambian
-   * los documentos (ids o títulos), no en cada pulsación: reconstruir el texto en
+   * los documentos (ids, títulos o rutas), no en cada pulsación: reconstruir el texto en
    * minúsculas de toda la biblioteca por tecla es O(n) con miles de documentos.
    * El progreso (página/zoom) no entra en la huella, así que cambiar de página no
    * la invalida.
@@ -105,6 +170,16 @@
   let docIndex: { fingerprint: string; entries: { doc: DocumentRecord; haystack: string }[] } | null =
     null;
 
+  /**
+   * Devuelve el índice en memoria de documentos y sus cadenas de búsqueda en minúsculas,
+   * reconstruyéndolo únicamente cuando cambia la huella de ids, títulos o rutas.
+   *
+   * @returns Lista de pares `{ doc, haystack }` lista para filtrar por subcadena.
+   *
+   * Casos contemplados:
+   * - La huella incluye separadores nulos (`\u0000`, `\u0001`) para evitar colisiones entre campos.
+   * - Renombrar una carpeta modifica `doc.path` e invalida automáticamente la caché.
+   */
   function documentIndex(): { doc: DocumentRecord; haystack: string }[] {
     const docs = [...documents.items.values()];
     let fingerprint = "";
@@ -121,11 +196,23 @@
     return entries;
   }
 
+  /**
+   * Construye y filtra la lista combinada de acciones y documentos que coinciden con la consulta.
+   *
+   * @param q Texto escrito por el usuario en el buscador.
+   * @returns Hasta 20 elementos priorizando saltos numéricos directos, acciones y documentos.
+   *
+   * Casos contemplados:
+   * - Consulta vacía: incluye todas las acciones seguidas de los primeros documentos hasta el límite de `20`.
+   * - Consulta puramente numérica (`/^\d+$/`): antepone la acción rápida `"Ir a página N"`.
+   * - Si un documento ya tiene pestaña abierta, ofrece `"Cambiar a ..."` en lugar de `"Abrir ..."`.
+   * - Acota siempre el resultado final con `.slice(0, 20)` para mantener la paleta ágil.
+   */
   function buildItems(q: string): Item[] {
     const ql = q.trim().toLowerCase();
     const out: Item[] = [];
 
-    // Acciones
+    // Catálogo de acciones ejecutables desde la paleta de comandos.
     const actions: Item[] = [
       { kind: "action", label: "Ir a la siguiente página", hint: "Navegación", command: SHORTCUTS.nextPage, action: () => {
         const tab = getActiveTab();
@@ -207,6 +294,7 @@
 
   let items = $state<Item[]>([]);
 
+  // Efecto reactivo: recalcula la lista con un debounce de 60 ms al cambiar `query`.
   $effect(() => {
     // `void query` fuerza el tracking: sin él, el efecto no se re-ejecutaba al
     // cambiar la búsqueda (la lectura dentro del timeout no se rastrea).
@@ -214,16 +302,33 @@
     clearTimeout(debounceTimer);
     debounceTimer = window.setTimeout(() => {
       items = buildItems(query);
+      // Reinicia el cursor de selección al principio de los nuevos resultados.
       index = 0;
     }, 60);
     return () => clearTimeout(debounceTimer);
   });
 
+  /**
+   * Cierra el popup de búsqueda y limpia el texto de la consulta.
+   *
+   * @returns Nada (`void`).
+   */
   function close() {
     ui.searchOpen = false;
     query = "";
   }
 
+  /**
+   * Cierra la paleta y ejecuta la acción asociada al elemento en la posición `i`.
+   *
+   * @param i Índice del resultado dentro de `items`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si el índice está fuera de rango o no existe el elemento, no realiza ninguna acción.
+   * - Cierra la paleta antes de ejecutar `item.action()` para que acciones que abran
+   *   otros modales o cambien el foco no queden tapadas.
+   */
   function execute(i: number) {
     const item = items[i];
     if (!item) return;
@@ -231,6 +336,18 @@
     item.action();
   }
 
+  /**
+   * Maneja la navegación por teclado dentro del campo de búsqueda.
+   *
+   * @param e Evento de teclado disparado en el `<input>`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - `Escape`: cierra la paleta sin ejecutar ninguna acción.
+   * - `ArrowDown` / `ArrowUp`: mueve la selección acotada a `[0, items.length - 1]` y la hace visible.
+   * - `Enter`: si la consulta está vacía o solo contiene espacios, cierra la paleta; de lo
+   *   contrario ejecuta el elemento seleccionado en `index`.
+   */
   function handleKey(e: KeyboardEvent) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -259,6 +376,15 @@
     }
   }
 
+  /**
+   * Asegura en el siguiente fotograma que la fila seleccionada permanezca visible dentro del scroll.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Usa `requestAnimationFrame` para esperar a que Svelte aplique la clase `.selected`.
+   * - Si el popup se desmontó o no hay elemento seleccionado, la operación es un no-op seguro.
+   */
   function scrollToSelected() {
     requestAnimationFrame(() => {
       const el = popupEl?.querySelector<HTMLElement>(".search-item.selected");

@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * @module Inspector
+   * Contenedor lateral derecho con pestañas para alternar entre información del
+   * documento, índice (outline) y miniaturas de página.
+   *
+   * Calcula dinámicamente `--inspector-top` para evitar solaparse con la barra de
+   * título cuando el ancho de la ventana o la longitud del título provocan colisión.
+   */
   import InfoPanel from "./InfoPanel.svelte";
   import OutlinePanel from "./OutlinePanel.svelte";
   import ThumbPanel from "./ThumbPanel.svelte";
@@ -28,6 +36,9 @@
     const titlebar = document.getElementById("titlebarEl");
 
     let frame = 0;
+    /**
+     * Agrupa múltiples notificaciones de tamaño en un único recálculo por fotograma.
+     */
     const schedule = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => updateInspectorTop());
@@ -37,6 +48,7 @@
     observer.observe(el);
     if (titlebar) observer.observe(titlebar);
     window.addEventListener("resize", schedule);
+    // Programa una medición inicial tras el volcado del DOM para el primer pintado.
     void nextTick().then(schedule);
 
     return () => {
@@ -46,6 +58,16 @@
     };
   });
 
+  /**
+   * Recalcula y aplica la variable CSS `--inspector-top` según si el inspector
+   * invade horizontalmente la zona ocupada por la barra de título.
+   *
+   * Casos contemplados:
+   * - Si `#inspectorEl` o `#titlebarEl` aún no existen en el DOM, retorna sin cambios.
+   * - Si falta alguna variable de espaciado o no es numérica, usa `10px` como respaldo.
+   * - Cuando `tb.right + gapPanel >= insp.left`, baja el panel por debajo de la barra
+   *   de título (`tb.bottom + gapEdge`); en caso contrario lo alinea al margen superior.
+   */
   function updateInspectorTop() {
     const root = document.documentElement;
     const inspector = document.getElementById("inspectorEl");
@@ -56,6 +78,7 @@
     const gapPanel = parseFloat(styles.getPropertyValue("--gap-panel")) || 10;
     const tb = titlebar.getBoundingClientRect();
     const insp = inspector.getBoundingClientRect();
+    // Si las cajas proyectadas se acercan menos de `gapPanel`, evita el solapamiento vertical.
     if (tb.right + gapPanel >= insp.left) {
       root.style.setProperty("--inspector-top", `${Math.round(tb.bottom + gapEdge)}px`);
     } else {
@@ -63,6 +86,9 @@
     }
   }
 
+  /**
+   * Cierra el panel del inspector limpiando la pestaña activa en el store de UI.
+   */
   function close() {
     ui.inspector = null;
   }

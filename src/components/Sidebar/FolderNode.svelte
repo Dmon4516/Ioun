@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * Nodo recursivo de carpeta dentro del árbol de archivos de la barra lateral.
+   *
+   * Gestiona la carga bajo demanda de hijos al expandirse, el retardo clic/doble clic
+   * para distinguir entre expandir y renombrar en línea, el borrado con confirmación,
+   * el menú contextual y las interacciones de arrastrar y soltar (antes, dentro o
+   * después de la carpeta) cuando la ordenación está en modo manual.
+   */
   import { onDestroy } from "svelte";
   import type { FolderRecord } from "$lib/types";
   import {
@@ -32,9 +40,11 @@
   let inputEl: HTMLInputElement | null = $state(null);
   let clickTimer = 0;
 
+  // Hijos actualmente cargados en memoria y estado de expansión reactivo de la carpeta.
   const children = $derived(childrenOf(folder.id));
   const isExpanded = $derived(folder.expanded);
 
+  // Banderas reactivas de arrastre y soltado para resaltar la zona exacta de inserción.
   const isDragging = $derived(dnd.active && dnd.kind === "folder" && dnd.id === folder.id);
   const isDropInside = $derived(
     dnd.active &&
@@ -55,12 +65,23 @@
     dnd.targetPosition === "after",
   );
 
+  // Carga los hijos al montar o reactivar una carpeta que ya figura como expandida.
   $effect(() => {
     // Una carpeta que arranca expandida (las raíces sincronizadas, por ejemplo)
     // necesita pedir sus hijos: con el árbol bajo demanda no vienen solos.
     if (isExpanded && !hasLoadedChildren(folder.id)) void loadFolderChildren(folder.id);
   });
 
+  /**
+   * Alterna el estado expandido/contraído de la carpeta y lo persiste en el backend.
+   *
+   * @returns Promesa resuelta cuando finaliza la persistencia en backend.
+   *
+   * Casos contemplados / límite:
+   * - Al expandir, dispara `loadFolderChildren` en segundo plano para refrescar el contenido.
+   * - Aplica el cambio de forma optimista; si `setFolderExpanded` falla, revierte
+   *   `folder.expanded` al valor previo y muestra una notificación.
+   */
   async function toggle(): Promise<void> {
     // Al expandir se piden frescos: la carpeta pudo cambiar desde la última vez.
     if (!folder.expanded) void loadFolderChildren(folder.id);
@@ -69,30 +90,55 @@
     try {
       await setFolderExpanded(folder.id, folder.expanded);
     } catch (error) {
+      // Reversión ante fallo de persistencia para mantener consistencia con el backend.
       folder.expanded = previous;
       console.error("[sidebar] No se pudo cambiar el estado de la carpeta", error);
       showToast("No se pudo actualizar la carpeta.");
     }
   }
 
+  /**
+   * Programa la alternancia de expansión tras un retardo de 220 ms para permitir doble clic.
+   *
+   * Casos contemplados / límite:
+   * - No hace nada si la fila se encuentra en modo de edición del nombre.
+   * - Reinicia el temporizador previo ante clics consecutivos.
+   */
   function onRowClick(): void {
     if (editing) return;
     clearTimeout(clickTimer);
     clickTimer = window.setTimeout(() => void toggle(), 220);
   }
 
+  /**
+   * Cancela el temporizador de expansión de un solo clic e inicia el renombrado en línea.
+   */
   function onRowDblClick(): void {
     clearTimeout(clickTimer);
     beginEdit();
   }
 
+  // Evita que un temporizador pendiente invoque `toggle()` tras desmontar el nodo.
   onDestroy(() => clearTimeout(clickTimer));
 
+  /**
+   * Activa el modo de edición inicializando el borrador con el nombre actual.
+   */
   function beginEdit() {
     draftName = folder.name;
     editing = true;
   }
 
+  /**
+   * Confirma el nuevo nombre de la carpeta y lo persiste si difiere del actual.
+   *
+   * @returns Promesa resuelta cuando finaliza la operación de renombrado.
+   *
+   * Casos contemplados / límite:
+   * - Un borrador vacío o compuesto solo de espacios se normaliza a `"Sin título"`.
+   * - Si el nombre normalizado coincide con `folder.name`, no ejecuta ninguna llamada IPC.
+   * - Aplica actualización optimista y revierte al nombre previo si `renameFolder` falla.
+   */
   async function commitEdit(): Promise<void> {
     const next = draftName.trim() || "Sin título";
     editing = false;
@@ -102,6 +148,7 @@
       try {
         await renameFolder(folder.id, next);
       } catch (error) {
+        // Reversión del nombre local si el backend rechaza el cambio.
         folder.name = previous;
         console.error("[sidebar] No se pudo renombrar la carpeta", error);
         showToast("No se pudo renombrar la carpeta.");
@@ -109,11 +156,26 @@
     }
   }
 
+  /**
+   * Abandona la edición en línea descartando los cambios del borrador.
+   */
   function cancelEdit() {
     editing = false;
     draftName = folder.name;
   }
 
+  /**
+   * Solicita confirmación y elimina la carpeta de la biblioteca.
+   *
+   * @returns Promesa resuelta tras eliminar la carpeta, limpiar stores y recargar la biblioteca.
+   *
+   * Casos contemplados / límite:
+   * - Adapta el mensaje de confirmación según `settings.deleteFolderContents` (quitar
+   *   documentos de Ioun sin borrar PDF de disco frente a moverlos a la raíz).
+   * - Aborta sin efectos si la persona cancela el diálogo.
+   * - Tras el borrado, descarta las pestañas y entradas de store de los documentos eliminados
+   *   y recarga la biblioteca. Ante error, registra y muestra notificación.
+   */
   async function handleDelete() {
     const message = settings.deleteFolderContents
       ? `¿Eliminar "${folder.name}" y quitar sus documentos de Ioun? Los PDF se conservarán en el disco.`
@@ -121,6 +183,7 @@
     if (!(await confirmDialog(message))) return;
     try {
       const removedDocumentIds = await deleteFolder(folder.id, settings.deleteFolderContents);
+      // Sincroniza pestañas abiertas y almacén de documentos antes de refrescar el árbol.
       forgetDocuments(removedDocumentIds);
       removedDocumentIds.forEach(removeDocument);
       await reloadLibrary();
@@ -130,6 +193,15 @@
     }
   }
 
+  /**
+   * Inicia una operación de arrastre de carpeta cuando el orden es manual.
+   *
+   * @param e Evento `dragstart` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Cancela el arrastre si `settings.librarySort !== "manual"` o mientras se edita el nombre.
+   * - Sale sin registrar estado si `e.dataTransfer` no está disponible.
+   */
   function onDragStart(e: DragEvent) {
     if (settings.librarySort !== "manual") {
       e.preventDefault();
@@ -145,10 +217,23 @@
     startDrag("folder", folder.id);
   }
 
+  /**
+   * Limpia el estado global de arrastre al finalizar el gesto.
+   */
   function onDragEnd() {
     endDrag();
   }
 
+  /**
+   * Calcula y actualiza la zona de soltado (`before`, `inside` o `after`) sobre la carpeta.
+   *
+   * @param e Evento `dragover` o `dragenter` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Ignora eventos si no hay arrastre activo o si la carpeta intenta soltarse sobre sí misma.
+   * - Divide la altura de la fila en franjas 28% superior (`before`), 44% central (`inside`)
+   *   y 28% inferior (`after`), evitando división por cero con `rect.height || 1`.
+   */
   function onDragOver(e: DragEvent) {
     if (!dnd.active) return;
     if (dnd.kind === "folder" && dnd.id === folder.id) return;
@@ -157,6 +242,7 @@
     if (!e.dataTransfer) return;
     e.dataTransfer.dropEffect = "move";
 
+    // Geometría vertical relativa a la fila para distinguir reordenación de anidación.
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const y = e.clientY - rect.top;
     const h = rect.height || 1;
@@ -168,11 +254,29 @@
     setDropTarget(folder.id, "folder", pos);
   }
 
+  /**
+   * Limpia el indicador de destino cuando el puntero sale realmente de la fila.
+   *
+   * @param e Evento `dragleave` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Ignora transiciones hacia elementos descendientes internos para evitar parpadeos.
+   */
   function onDragLeave(e: DragEvent) {
     if ((e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return;
     clearDropTarget();
   }
 
+  /**
+   * Ejecuta el soltado sobre esta carpeta y recarga la biblioteca si tuvo éxito.
+   *
+   * @param e Evento `drop` nativo del DOM.
+   * @returns Promesa resuelta al completar el movimiento y la recarga opcional.
+   *
+   * Casos contemplados / límite:
+   * - Detiene la propagación para evitar que el contenedor raíz `FileTree` reinterprete el drop.
+   * - Si `performDrop()` devuelve `false`, notifica el error al usuario.
+   */
   async function onDrop(e: DragEvent) {
     e.preventDefault();
     e.stopPropagation();
@@ -181,6 +285,11 @@
     else showToast("No se pudo mover el elemento.");
   }
 
+  /**
+   * Abre el menú contextual de la carpeta con acciones de expansión, renombrado y borrado.
+   *
+   * @param e Evento `contextmenu` nativo del DOM.
+   */
   function onContextMenu(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();

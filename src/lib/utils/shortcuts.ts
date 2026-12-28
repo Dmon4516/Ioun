@@ -1,5 +1,11 @@
+/**
+ * Catálogo centralizado de etiquetas de atajos de teclado mostradas en
+ * tooltips, menús y ayudas visuales, adaptado al convenio de símbolos de Apple
+ * (`⌘`, `⇧`) o del resto de plataformas (`Ctrl+`, `Shift+`).
+ */
 import { isMac } from "./keyboard";
 
+/** Mapa inmutable de acciones de Ioun a su representación textual de atajo. */
 export const SHORTCUTS = {
   search: isMac ? "⌘K" : "Ctrl+K",
   searchAlt: "/",

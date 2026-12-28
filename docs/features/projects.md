@@ -113,6 +113,7 @@ excluidas deben permanecer separadas de las fuentes.
 
 ## Límites con otros flujos
 
+- **Espacios:** un proyecto puede asociarse a uno o más espacios configurables sin duplicar archivos ni sustituir `spaces`, `folders` ni las categorías. El espacio aporta la vista y configuración por defecto (o heredada de los ajustes generales), mientras que el proyecto mantiene su documento principal, orden, exclusiones y perfiles de exportación.
 - **Biblioteca:** sigue gestionando documentos, carpetas sincronizadas,
   categorías y papelera. Crear un proyecto no duplica esas responsabilidades.
 - **Formato:** el módulo Typst/LaTeX interpreta compilación y diagnósticos; el

@@ -1,4 +1,10 @@
 <script lang="ts">
+  /**
+   * @module InfoPanel
+   * Panel de información del inspector que muestra metadatos del registro local y
+   * del archivo PDF (título, autor, productor, fecha de creación), categorías y
+   * estado de lectura actual, además de alojar las secciones de comentarios y marcadores.
+   */
   import type { DocumentRecord } from "$lib/types";
   import { settings } from "$lib/stores/settings.svelte";
   import { documents } from "$lib/stores/documents.svelte";
@@ -28,6 +34,7 @@
   let metaGeneration = 0;
 
   // Dependencias granulares: id y ruta derivados, no el objeto `doc`.
+  // Extrae metadatos internos del PDF y descarta respuestas rezagadas con `metaGeneration`.
   $effect(() => {
     const id = docId;
     const path = docPath;
@@ -36,10 +43,12 @@
     void (async () => {
       try {
         const pdf = await openDocument(id, path);
+        // Comprueba vigencia tras cada `await` porque el usuario pudo cambiar de documento.
         if (token !== metaGeneration) return;
         const { info } = await pdf.getMetadata();
         if (token !== metaGeneration) return;
         const anyInfo = info as Record<string, unknown> | undefined;
+        // Solo conserva campos de tipo cadena para evitar valores no imprimibles del diccionario PDF.
         pdfMeta = {
           title: typeof anyInfo?.Title === "string" ? anyInfo.Title : undefined,
           author: typeof anyInfo?.Author === "string" ? anyInfo.Author : undefined,
@@ -47,6 +56,7 @@
           createdAt: typeof anyInfo?.CreationDate === "string" ? anyInfo.CreationDate : undefined,
         };
       } catch {
+        // Si falla la lectura de metadatos, se ocultan esas filas sin bloquear el resto del panel.
         if (token === metaGeneration) pdfMeta = null;
       }
     })();
@@ -54,6 +64,9 @@
 
   let infoCollapsed = $state(false);
 
+  /**
+   * Alterna el estado expandido o contraído de la cuadrícula de información del documento.
+   */
   function toggleInfo() {
     infoCollapsed = !infoCollapsed;
   }

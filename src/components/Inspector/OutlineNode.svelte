@@ -1,4 +1,10 @@
 <script lang="ts">
+  /**
+   * @module OutlineNode
+   * Nodo recursivo del índice (outline) del PDF. Muestra el título de la entrada,
+   * su número de página de destino y un chevron para expandir o contraer sus hijos
+   * sin disparar la navegación de la fila.
+   */
   import type { OutlineNode } from "$lib/pdf/outline";
   import OutlineNodeComponent from "./OutlineNode.svelte";
 
@@ -12,7 +18,9 @@
     onNavigate: (page: number | null) => void;
   } = $props();
 
+  // Indica si la entrada posee subnodos anidados que pueden desplegarse.
   const hasChildren = $derived(node.children.length > 0);
+  // Estado local de expansión; los nodos arrancan desplegados por defecto.
   let expanded = $state(true);
 </script>
 

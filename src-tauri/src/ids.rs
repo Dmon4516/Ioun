@@ -12,6 +12,24 @@
 
 use uuid::Uuid;
 
+/// Genera un identificador único con el formato `{prefix}-{32 hex chars}`.
+///
+/// Utiliza `Uuid::new_v4` en su representación simple (sin guiones) para
+/// producir IDs aleatorios de 32 caracteres hexadecimales tras el prefijo.
+///
+/// # Parámetros
+///
+/// - `prefix`: prefijo de dominio que identifica el tipo de entidad (por
+///   ejemplo `doc`, `folder`, `bm`, `cm`, `cat` o `trash`).
+///
+/// # Retorno
+///
+/// Cadena con el identificador generado en la forma `{prefix}-{uuid_simple}`.
+///
+/// # Casos límite
+///
+/// - No valida ni recorta `prefix`; se interpola tal cual antes del guion.
+/// - Es seguro invocarla concurrentemente desde múltiples hilos.
 pub fn new_id(prefix: &str) -> String {
     let id = Uuid::new_v4().simple().to_string();
     format!("{prefix}-{id}")

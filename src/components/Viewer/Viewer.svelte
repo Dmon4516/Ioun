@@ -1,10 +1,25 @@
 <script lang="ts">
+  /**
+   * Contenedor raíz del visor de documentos.
+   *
+   * Resuelve dinámicamente el componente de vista registrado para el tipo
+   * (`doc.kind`) de la pestaña activa a través de `getModule`. Cuando no hay
+   * pestaña activa o el formato carece de un visor registrado, presenta el
+   * estado vacío correspondiente.
+   */
   import { getActiveTab } from "$lib/stores/tabs.svelte";
   import { documents } from "$lib/stores/documents.svelte";
   import { getModule } from "$lib/modules/registry";
 
+  /** Pestaña activa actual. */
   const activeTab = $derived(getActiveTab());
+  /** Documento correspondiente a la pestaña activa, o `null` si no hay ninguno cargado. */
   const doc = $derived(activeTab ? documents.items.get(activeTab.docId) ?? null : null);
+  /**
+   * Componente de vista asociado al tipo de documento activo.
+   * Casos límite: devuelve `null` si no hay documento o si el registro no tiene
+   * un módulo con `View` para `doc.kind`.
+   */
   const ModuleView = $derived.by(() => {
     if (!doc) return null;
     return getModule(doc.kind)?.View ?? null;

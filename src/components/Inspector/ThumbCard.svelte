@@ -1,4 +1,11 @@
 <script lang="ts">
+  /**
+   * @module ThumbCard
+   * Tarjeta individual de miniatura dentro de `ThumbPanel`. Renderiza de forma
+   * perezosa la página del PDF en un `<canvas>` cuando entra en el área visible
+   * gestionada por `ThumbVisibility`, ajusta la hoja a la proporción real de la
+   * página y cancela/libera recursos al cambiar de documento, redimensionar o desmontarse.
+   */
   import { getContext, untrack } from "svelte";
   import { openDocument } from "$lib/pdf/loader";
   import { getPageCached, renderPageToCanvas, releaseCanvas } from "$lib/pdf/renderPage";
@@ -43,6 +50,14 @@
   const sheetWidthCss = $derived(sheetWidth > 0 ? `${sheetWidth}px` : "100%");
   const sheetHeightCss = $derived(sheetHeight > 0 ? `${sheetHeight}px` : "auto");
 
+  /**
+   * Calcula y almacena las dimensiones de la hoja visible dentro de la tarjeta
+   * preservando la relación de aspecto actual (`sheetAspect`).
+   *
+   * Casos contemplados:
+   * - Si `rootEl` todavía no está montado, no realiza cambios.
+   * - Descuenta `CARD_INSET` en ancho y alto para alojar padding, marco y resalte.
+   */
   function measureSheet(): void {
     if (!rootEl) return;
     const size = thumbSheetSize(
@@ -54,11 +69,28 @@
     sheetHeight = size.height;
   }
 
+  // Reajusta la hoja cada vez que cambia la proporción conocida de la página.
   $effect(() => {
     void sheetAspect;
     measureSheet();
   });
 
+  /**
+   * Renderiza la página PDF en el canvas de la miniatura respetando visibilidad,
+   * densidad de píxeles del dispositivo y cambios concurrentes.
+   *
+   * @returns Promesa que finaliza tras completar, cancelar o fallar el renderizado.
+   *
+   * Casos contemplados / límite:
+   * - Guardias de entrada: aborta si falta DOM, ya está renderizada, hay un render
+   *   en curso, la tarjeta no está cerca del viewport o el ancho medido es `< 1`.
+   * - Concurrencia y cancelación: comprueba `generation !== renderGeneration` tras
+   *   cada `await` y libera el canvas si la petición quedó obsoleta.
+   * - DPR acotado entre `1` y `2` para mantener nitidez sin sobreconsumir memoria.
+   * - En `finally`: limpia `busy`, reintenta si la generación avanzó mientras
+   *   sigue visible o re-renderiza si el ancho de la tarjeta cambió más de 1 px.
+   * - Error de renderizado: lo registra en consola identificado por número de página.
+   */
   async function doRender() {
     if (!canvasEl || !rootEl || rendered || busy || !nearViewport) return;
     const targetWidth = Math.floor(rootEl.clientWidth);
@@ -71,6 +103,7 @@
       const pdfPage = await getPageCached(pdf, page, docId);
       if (generation !== renderGeneration) return;
       const baseViewport = pdfPage.getViewport({ scale: 1 });
+      // Guarda la proporción real de la página (puede diferir de la de la página 1).
       pageRatio = pageAspect(baseViewport.width, baseViewport.height);
       const scale = targetWidth / baseViewport.width;
       // DPR adaptativo: no forzar 2× en pantallas de 1×.
@@ -93,6 +126,7 @@
     } finally {
       busy = false;
       if (generation !== renderGeneration) {
+        // Hubo una invalidación durante este render: relanza si sigue cerca del viewport.
         if (nearViewport) void doRender();
       } else if (
         nearViewport &&
@@ -101,6 +135,7 @@
         canvasEl &&
         Math.abs(rootEl.clientWidth - renderedWidth) > 1
       ) {
+        // El contenedor cambió de ancho mientras se pintaba: invalida y vuelve a pintar.
         releaseCanvas(canvasEl);
         rendered = false;
         void doRender();
@@ -134,15 +169,18 @@
     });
   });
 
+  // Suscribe la tarjeta al observador de visibilidad y a cambios de layout del panel.
   $effect(() => {
     if (!rootEl || !visibility) return;
     const unobserve = visibility.observe(rootEl, (isVisible) => {
       nearViewport = isVisible;
+      // `untrack` evita acoplar la suscripción reactiva a los estados internos de `doRender`.
       if (isVisible) untrack(doRender);
     });
     const unsubscribeLayout = visibility.onLayoutChange(() => {
       measureSheet();
       if (!rootEl || !canvasEl || Math.abs(rootEl.clientWidth - renderedWidth) <= 1) return;
+      // Debounce de 100 ms para no re-renderizar en cada paso intermedio del deslizador de tamaño.
       clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         if (
@@ -164,6 +202,7 @@
     };
   });
 
+  // Cancela cualquier tarea PDF en vuelo, limpia temporizadores y libera memoria gráfica al desmontar.
   $effect(() => () => {
     renderGeneration++;
     activeRenderTask?.cancel();

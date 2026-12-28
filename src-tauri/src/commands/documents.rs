@@ -1,17 +1,41 @@
+//! Comandos IPC relacionados con documentos PDF, progreso de lectura, diálogos
+//! nativos de selección, conteo de páginas y lectura por rangos de bytes.
+//!
+//! Valida permisos de acceso contra los documentos activos en la biblioteca
+//! (`in_library = 1`) y acota el tamaño tanto del parseo con `lopdf` como de
+//! las lecturas de rangos para proteger la memoria de la aplicación.
+
 use crate::db;
 use crate::db::models::{DOCUMENT_COLUMNS, DocumentRecord};
 use serde::{Deserialize, Serialize};
 use tauri_plugin_dialog::DialogExt;
 
+/// Preferencias tipadas de visualización por documento almacenadas en
+/// `documents.view_json`.
+///
+/// El atributo `deny_unknown_fields` evita persistir claves inesperadas enviadas
+/// desde el frontend.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DocumentView {
+    /// Número de páginas mostradas por fila (rango válido `1..=4`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pages_per_row: Option<u8>,
+    /// Indica si el visor utiliza desplazamiento continuo entre páginas.
     #[serde(skip_serializing_if = "Option::is_none")]
     continuous_scroll: Option<bool>,
 }
 
+/// Lista todos los documentos registrados ordenados por fecha de creación
+/// descendente.
+///
+/// # Retorno
+///
+/// Vector de `DocumentRecord` hidratados con `DOCUMENT_COLUMNS`.
+///
+/// # Errores
+///
+/// Devuelve error textual si falla el acceso al pool o la consulta SQL.
 #[tauri::command]
 pub async fn list_documents() -> Result<Vec<DocumentRecord>, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -22,8 +46,25 @@ pub async fn list_documents() -> Result<Vec<DocumentRecord>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Actualiza la configuración de vista (`view_json`) de un documento.
+///
+/// # Parámetros
+///
+/// - `doc_id`: identificador del documento.
+/// - `view`: objeto JSON con los campos admitidos por `DocumentView`.
+///
+/// # Retorno
+///
+/// `Ok(())` si se actualizó la fila del documento.
+///
+/// # Errores
+///
+/// Devuelve error si el JSON contiene campos desconocidos o tipos inválidos, si
+/// `pagesPerRow` está fuera de `1..=4`, si el documento no existe o si falla
+/// SQLite.
 #[tauri::command]
 pub async fn set_doc_view(doc_id: String, view: serde_json::Value) -> Result<(), String> {
+    // Deserialización estricta para validar esquema antes de persistir.
     let view: DocumentView = serde_json::from_value(view).map_err(|e| e.to_string())?;
     if view
         .pages_per_row
@@ -46,6 +87,31 @@ pub async fn set_doc_view(doc_id: String, view: serde_json::Value) -> Result<(),
     Ok(())
 }
 
+/// Guarda la última página leída, el nivel de zoom y la marca temporal de
+/// apertura de un documento, además de incluirlo en recientes (`in_recent = 1`).
+///
+/// # Parámetros
+///
+/// - `doc_id`: identificador del documento.
+/// - `page`: número de página actual (debe ser `>= 1` y no exceder `pages` si
+///   `pages > 0`).
+/// - `zoom`: porcentaje de zoom finito en el rango `40.0..=999.0`.
+///
+/// # Retorno
+///
+/// `Ok(())` tras actualizar la fila en `documents`.
+///
+/// # Errores
+///
+/// Devuelve error si `page` o `zoom` son inválidos, si el documento no existe,
+/// si la página supera el total conocido o si falla SQLite.
+///
+/// # Casos límite
+///
+/// - Si `pages == 0` (total aún desconocido), permite guardar cualquier página
+///   mayor o igual que `1`.
+/// - Cuando `UPDATE` afecta a 0 filas, ejecuta una consulta adicional para
+///   diferenciar entre documento inexistente y página fuera de rango.
 #[tauri::command]
 pub async fn save_document_progress(doc_id: String, page: i64, zoom: f64) -> Result<(), String> {
     if page < 1 || !zoom.is_finite() || !(40.0..=999.0).contains(&zoom) {
@@ -57,6 +123,7 @@ pub async fn save_document_progress(doc_id: String, page: i64, zoom: f64) -> Res
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis() as i64;
+    // Permite actualizar cuando `pages = 0` (conteo pendiente) o `pages >= page`.
     let result = sqlx::query(
         "UPDATE documents \
          SET last_page = ?, last_zoom = ?, last_opened = ?, in_recent = 1 \
@@ -85,6 +152,20 @@ pub async fn save_document_progress(doc_id: String, page: i64, zoom: f64) -> Res
     Ok(())
 }
 
+/// Actualiza el total de páginas registrado de un documento.
+///
+/// # Parámetros
+///
+/// - `doc_id`: identificador del documento.
+/// - `pages`: nuevo total de páginas (`>= 0`; `0` representa conteo pendiente).
+///
+/// # Retorno
+///
+/// `Ok(())` cuando se actualizó el registro.
+///
+/// # Errores
+///
+/// Devuelve error si `pages < 0`, si el documento no existe o si falla SQLite.
 #[tauri::command]
 pub async fn update_document_pages(doc_id: String, pages: i64) -> Result<(), String> {
     if pages < 0 {
@@ -94,6 +175,25 @@ pub async fn update_document_pages(doc_id: String, pages: i64) -> Result<(), Str
     update_document_pages_inner(pool, doc_id, pages).await
 }
 
+/// Implementación interna de `update_document_pages` parametrizada por pool.
+///
+/// Si `pages > 0`, acota `last_page` al rango `1..=pages`. Si `pages == 0`,
+/// preserva intacta `last_page` para no destruir la posición de lectura cuando
+/// un archivo falla al analizarse.
+///
+/// # Parámetros
+///
+/// - `pool`: pool SQLite donde ejecutar la actualización.
+/// - `doc_id`: identificador del documento.
+/// - `pages`: total de páginas no negativo.
+///
+/// # Retorno
+///
+/// `Ok(())` cuando se actualizó exactamente una fila.
+///
+/// # Errores
+///
+/// Devuelve error si el documento no existe o si falla la consulta SQL.
 pub(crate) async fn update_document_pages_inner(
     pool: &sqlx::SqlitePool,
     doc_id: String,
@@ -120,6 +220,23 @@ pub(crate) async fn update_document_pages_inner(
     Ok(())
 }
 
+/// Abre un diálogo nativo de selección múltiple filtrado a archivos PDF.
+///
+/// Se ejecuta mediante `spawn_blocking` para no bloquear el hilo del runtime
+/// asíncrono mientras el sistema operativo muestra la ventana modal.
+///
+/// # Parámetros
+///
+/// - `app`: identificador de la aplicación Tauri para acceder al plugin de diálogos.
+///
+/// # Retorno
+///
+/// Vector con las rutas seleccionadas, o vacío si el usuario canceló el diálogo.
+///
+/// # Errores
+///
+/// Devuelve error si falla `spawn_blocking` o alguna ruta seleccionada no puede
+/// convertirse a `PathBuf`.
 #[tauri::command]
 pub async fn open_pdf_dialog(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     let result = tokio::task::spawn_blocking(move || {
@@ -141,6 +258,24 @@ pub async fn open_pdf_dialog(app: tauri::AppHandle) -> Result<Vec<String>, Strin
         .collect()
 }
 
+/// Abre un diálogo nativo para seleccionar una única carpeta del sistema.
+///
+/// # Parámetros
+///
+/// - `app`: identificador de la aplicación Tauri para invocar el diálogo nativo.
+///
+/// # Retorno
+///
+/// `Some(ruta)` si el usuario eligió una carpeta válida, o `None` si canceló.
+///
+/// # Errores
+///
+/// Devuelve error si falla `spawn_blocking`.
+///
+/// # Casos límite
+///
+/// - Si la selección no es una ruta local convertible (`into_path().ok()`), se
+///   devuelve `None`.
 #[tauri::command]
 pub async fn open_folder_dialog(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let result = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
@@ -159,6 +294,26 @@ pub async fn open_folder_dialog(app: tauri::AppHandle) -> Result<Option<String>,
 /// al abrirlo. Ver TECH_DEBT.md.
 const MAX_PDF_BYTES_FOR_COUNT: u64 = 512 * 1024 * 1024;
 
+/// Cuenta las páginas de un archivo PDF en disco usando `lopdf`.
+///
+/// # Parámetros
+///
+/// - `path`: ruta local del archivo PDF.
+///
+/// # Retorno
+///
+/// Número total de páginas del documento como `i64`.
+///
+/// # Errores
+///
+/// Devuelve error si no pueden leerse los metadatos, si el tamaño supera
+/// `MAX_PDF_BYTES_FOR_COUNT` o si `lopdf` no logra parsear el archivo.
+///
+/// # Casos límite
+///
+/// - Evita cargar en memoria archivos mayores de 512 MiB; en esos casos el
+///   flujo de biblioteca registra el documento con `pages = 0` para que pdf.js
+///   actualice el conteo al abrirlo.
 pub fn count_pages(path: &str) -> Result<i64, String> {
     let metadata =
         std::fs::metadata(path).map_err(|e| format!("No se pudo leer el archivo: {e}"))?;
@@ -182,6 +337,22 @@ pub fn count_pages(path: &str) -> Result<i64, String> {
 /// tope evita que una llamada pida el archivo entero de una vez.
 const MAX_PDF_RANGE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Valida que un rango semiabierto de bytes desde `begin` hasta `end`
+/// (exclusivo) no esté vacío ni supere `MAX_PDF_RANGE_BYTES`.
+///
+/// # Parámetros
+///
+/// - `begin`: desplazamiento inicial inclusivo en bytes.
+/// - `end`: desplazamiento final exclusivo en bytes.
+///
+/// # Retorno
+///
+/// `Ok(())` si `end > begin` y `end - begin <= MAX_PDF_RANGE_BYTES`.
+///
+/// # Errores
+///
+/// Devuelve error si el rango es vacío o invertido, o si supera el límite de
+/// 16 MiB.
 fn validate_pdf_range(begin: u64, end: u64) -> Result<(), String> {
     if end <= begin {
         return Err("El rango pedido está vacío".into());
@@ -194,9 +365,28 @@ fn validate_pdf_range(begin: u64, end: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Comprueba que el archivo está activo en la biblioteca: conservar una fila
-/// histórica (por ejemplo, para recientes o papelera) no debe conservar acceso
-/// de lectura al archivo.
+/// Comprueba que el archivo está activo en la biblioteca (`in_library = 1`).
+///
+/// Conservar una fila histórica (por ejemplo, para recientes o papelera) no
+/// debe conservar acceso de lectura al archivo en disco.
+///
+/// # Parámetros
+///
+/// - `pool`: pool SQLite donde comprobar el registro.
+/// - `path`: ruta del archivo solicitada.
+///
+/// # Retorno
+///
+/// `true` si existe una fila con `in_library = 1` y esa ruta exacta; `false`
+/// en caso contrario.
+///
+/// # Errores
+///
+/// Propaga errores SQL como `String`.
+///
+/// # Casos límite
+///
+/// - En Windows normaliza separadores `\` a `/` durante la comparación SQL.
 async fn is_registered_document(pool: &sqlx::SqlitePool, path: &str) -> Result<bool, String> {
     #[cfg(windows)]
     let found: Option<i64> = sqlx::query_scalar(
@@ -217,10 +407,28 @@ async fn is_registered_document(pool: &sqlx::SqlitePool, path: &str) -> Result<b
     Ok(found.is_some())
 }
 
-/// Lee `[begin, end)` del archivo. `end` es exclusivo, como lo pide pdf.js
-/// (`Range: bytes=begin-(end-1)`). Se recorta al tamaño real y un `begin` más
-/// allá del final devuelve un rango vacío: pdf.js lo tolera y devolver un error
-/// rompería la carga de un documento que encogió desde el último sync.
+/// Lee el rango semiabierto `[begin, end)` de un archivo en disco.
+///
+/// `end` es exclusivo, como lo pide pdf.js (`Range: bytes=begin-(end-1)`). Se
+/// recorta al tamaño real y un `begin` más allá del final devuelve un rango
+/// vacío: pdf.js lo tolera y devolver un error rompería la carga de un
+/// documento que encogió desde el último sync.
+///
+/// # Parámetros
+///
+/// - `path`: ruta del archivo a leer.
+/// - `begin`: desplazamiento inicial inclusivo en bytes.
+/// - `end`: desplazamiento final exclusivo en bytes.
+///
+/// # Retorno
+///
+/// Vector con los bytes efectivamente leídos (posiblemente vacío si `begin`
+/// alcanza o supera el tamaño del archivo).
+///
+/// # Errores
+///
+/// Devuelve error si falla la apertura, la lectura de metadatos, el `seek` o la
+/// lectura del bloque solicitado.
 async fn read_range_from_file(
     path: &std::path::Path,
     begin: u64,
@@ -232,6 +440,7 @@ async fn read_range_from_file(
         .await
         .map_err(|e| format!("No se pudo abrir el archivo: {e}"))?;
     let length = file.metadata().await.map_err(|e| e.to_string())?.len();
+    // Si el archivo encogió desde la última consulta, devuelve vacío en lugar de error.
     if begin >= length {
         return Ok(Vec::new());
     }
@@ -246,9 +455,25 @@ async fn read_range_from_file(
     Ok(buffer)
 }
 
-/// Longitud real del archivo en disco. pdf.js necesita el total antes de pedir
-/// rangos, y tomarlo del disco evita depender del `size_bytes` guardado (que
-/// puede estar desactualizado si el archivo cambió de tamaño).
+/// Devuelve la longitud real en bytes de un documento PDF registrado en disco.
+///
+/// pdf.js necesita el total antes de pedir rangos, y tomarlo del disco evita
+/// depender del `size_bytes` guardado (que puede estar desactualizado si el
+/// archivo cambió de tamaño).
+///
+/// # Parámetros
+///
+/// - `path`: ruta del archivo registrado en la biblioteca.
+///
+/// # Retorno
+///
+/// Tamaño real del archivo en bytes.
+///
+/// # Errores
+///
+/// Devuelve error si la base de datos no está disponible, si el documento no
+/// está activo en la biblioteca, si no puede leerse el archivo o si la ruta no
+/// apunta a un archivo regular.
 #[tauri::command]
 pub async fn pdf_file_length(path: String) -> Result<u64, String> {
     let pool = db::pool().await.map_err(|e| e.to_string())?;
@@ -264,7 +489,24 @@ pub async fn pdf_file_length(path: String) -> Result<u64, String> {
     Ok(metadata.len())
 }
 
-/// Devuelve los bytes `[begin, end)` del documento registrado en la biblioteca.
+/// Devuelve los bytes `[begin, end)` del documento registrado en la biblioteca
+/// como respuesta binaria IPC.
+///
+/// # Parámetros
+///
+/// - `path`: ruta del PDF registrado en la biblioteca.
+/// - `begin`: desplazamiento inicial inclusivo en bytes.
+/// - `end`: desplazamiento final exclusivo en bytes.
+///
+/// # Retorno
+///
+/// `tauri::ipc::Response` con el bloque binario leído (vacío si `begin` es
+/// mayor o igual al tamaño actual del archivo).
+///
+/// # Errores
+///
+/// Devuelve error si el rango no supera `validate_pdf_range`, si el documento
+/// no está registrado con `in_library = 1` o si falla la lectura en disco.
 #[tauri::command]
 pub async fn read_pdf_range(
     path: String,

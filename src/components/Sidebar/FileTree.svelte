@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * Árbol principal de archivos y carpetas de la raíz de la biblioteca.
+   *
+   * Renderiza recursivamente las carpetas mediante `FolderNode` y los documentos de raíz
+   * mediante `FileRow`. Además, cuando el documento activo queda oculto dentro de una
+   * carpeta contraída (o aún no cargada), muestra un acceso fijado al final del árbol
+   * y gestiona el destino de soltado (drop) para mover elementos a la raíz.
+   */
   import {
     childrenOf,
     folderContaining,
@@ -12,12 +20,16 @@
   import FolderNode from "./FolderNode.svelte";
   import FileRow from "./FileRow.svelte";
 
+  // Hijos directos (carpetas y documentos) ubicados en la raíz de la biblioteca.
   const root = $derived(childrenOf(null));
+  // Detecta si el documento de la pestaña activa pertenece a la biblioteca pero está
+  // oculto porque alguna carpeta ancestro está contraída o no cargada en memoria.
   const activeDocInCollapsedFolder = $derived.by(() => {
     const docId = getActiveTab()?.docId;
     if (!docId || !isDocInLibrary(docId)) return null;
 
     let folderId = folderContaining(docId);
+    // Protección frente a posibles ciclos en las referencias `parentId`.
     const visited = new Set<string>();
     while (folderId && !visited.has(folderId)) {
       visited.add(folderId);
@@ -31,6 +43,16 @@
     return null;
   });
 
+  /**
+   * Habilita el contenedor del árbol como destino de soltado mientras hay un arrastre activo.
+   *
+   * @param e Evento `dragover` nativo del DOM.
+   *
+   * Casos contemplados / límite:
+   * - Ignora eventos si no hay operación interna activa en `dnd.active`.
+   * - Limpia el destino específico solo cuando el puntero está sobre el fondo del árbol o
+   *   el estado vacío `.empty`, interpretando el soltado como un movimiento a la raíz.
+   */
   function onDragOver(e: DragEvent) {
     if (!dnd.active) return;
     e.preventDefault();
@@ -40,6 +62,18 @@
     }
   }
 
+  /**
+   * Completa la operación de arrastrar y soltar y recarga la estructura de la biblioteca.
+   *
+   * @param e Evento `drop` nativo del DOM.
+   * @returns Promesa resuelta una vez aplicado el movimiento y refrescada la biblioteca.
+   *
+   * Casos contemplados / límite:
+   * - Ignora el evento si no hay arrastre activo (`!dnd.active`).
+   * - Si `performDrop()` devuelve `false`, notifica el fallo y omite la recarga.
+   * - Ante excepción durante el movimiento o `reloadLibrary()`, registra el error en consola
+   *   y muestra un aviso con el detalle.
+   */
   async function onDrop(e: DragEvent) {
     if (!dnd.active) return;
     e.preventDefault();

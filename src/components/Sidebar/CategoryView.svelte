@@ -1,4 +1,12 @@
 <script lang="ts">
+  /**
+   * Vista de la biblioteca agrupada por categorías dentro de la barra lateral.
+   *
+   * Recopila únicamente los documentos presentes en la biblioteca (raíz y carpetas
+   * cargadas), los distribuye en sus categorías registradas y agrupa bajo `"Sin organizar"`
+   * aquellos sin ninguna categoría válida. Un documento con múltiples categorías
+   * aparece en cada grupo correspondiente.
+   */
   import { documents } from "$lib/stores/documents.svelte";
   import { library } from "$lib/stores/library.svelte";
   import { settings } from "$lib/stores/settings.svelte";
@@ -6,13 +14,17 @@
   import { getTabByDocId, setActiveTab, openDocument } from "$lib/stores/tabs.svelte";
   import Icon from "$components/Icon.svelte";
 
+  // Agrupación reactiva de documentos de la biblioteca por categoría, omitiendo grupos vacíos.
   const docsByCategory = $derived.by(() => {
+    // Conjunto de documentos visibles en la biblioteca (raíz y carpetas en memoria).
     const inLib = new Set<string>();
     for (const id of library.rootDocIds) inLib.add(id);
     for (const docs of Object.values(library.folderDocs)) {
       for (const id of docs) inLib.add(id);
     }
 
+    // Se inicializan primero los grupos de categorías conocidas para preservar su orden
+    // y se añade al final el cubo reservado para documentos sin categoría válida.
     const groups = new Map<string, { name: string; color: string; docs: typeof documents.items extends Map<string, infer V> ? V[] : never[] }>();
 
     for (const cat of documents.categories) {
@@ -21,7 +33,9 @@
     groups.set("__none", { name: "Sin organizar", color: "#8e8e93", docs: [] });
 
     for (const doc of documents.items.values()) {
+      // Ignora documentos fuera de la biblioteca (por ejemplo, abiertos externamente).
       if (!inLib.has(doc.id)) continue;
+      // Filtra posibles referencias a categorías ya eliminadas.
       const categoryIds = doc.categoryIds.filter((id) => groups.has(id));
       if (categoryIds.length === 0) {
         groups.get("__none")!.docs.push(doc);
@@ -35,6 +49,15 @@
       .map(([id, g]) => ({ id, ...g }));
   });
 
+  /**
+   * Abre un documento en el área de pestañas o activa su pestaña si ya está abierto.
+   *
+   * @param docId Identificador del documento seleccionado.
+   *
+   * Casos contemplados / límite:
+   * - Si ya existe una pestaña para `docId`, la activa sin abrir un duplicado.
+   * - En caso contrario, delega en `openDocument` para crear y enfocar una nueva pestaña.
+   */
   function openDoc(docId: string) {
     const tab = getTabByDocId(docId);
     if (tab) setActiveTab(tab.id);

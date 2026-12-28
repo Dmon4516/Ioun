@@ -1,13 +1,20 @@
 <script lang="ts">
   /**
-   * Menú contextual ligero, autocontenido.
-   * Se monta en el documento al mostrar y se destruye al ocultar.
+   * Menú contextual ligero y autocontenido para acciones de la barra lateral.
+   *
+   * Se monta en el documento al mostrarse y se destruye al cerrarse. Atrapa el foco
+   * mediante `focusTrap`, se cierra al hacer clic fuera (`clickOutside`) y ajusta su
+   * posición automáticamente para permanecer dentro de los límites del viewport.
    */
   import { clickOutside, focusTrap } from "$lib/actions";
 
+  /** Entrada individual mostrada en el menú contextual. */
   interface Item {
+    /** Texto visible de la opción (se usa también como clave en el bloque `#each`). */
     label: string;
+    /** Indica si la acción es destructiva para aplicar estilo de advertencia. */
     danger?: boolean;
+    /** Callback síncrono ejecutado antes de cerrar el menú. */
     action: () => void;
   }
 
@@ -22,6 +29,9 @@
   let posX = $state(0);
   let posY = $state(0);
 
+  // Recalcula las coordenadas efectivas del menú cuando el elemento está montado o
+  // cambian `x`/`y`, acotándolas con un margen de 8 px respecto al viewport.
+  // Si la ventana es más pequeña que el menú, `Math.max(8, ...)` evita coordenadas negativas.
   $effect(() => {
     if (!el) return;
     const rect = el.getBoundingClientRect();

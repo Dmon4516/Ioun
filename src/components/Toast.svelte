@@ -1,4 +1,16 @@
 <script lang="ts">
+  /**
+   * Componente de notificación efímera (toast) flotante en la parte inferior central.
+   *
+   * Muestra el mensaje reactivo del store `toast` cuando `toast.visible` es verdadero
+   * y permite descartarlo manualmente haciendo clic sobre el botón. Anuncia los cambios
+   * de forma no intrusiva mediante `aria-live="polite"`.
+   *
+   * Casos contemplados:
+   * - Cuando `toast.visible` es `false`, no renderiza ningún nodo en el DOM.
+   * - Al pulsar la notificación, invoca `hideToast` para ocultarla de inmediato.
+   * - Adapta su fondo en modo opaco mediante la clase global `body.opaque-surfaces`.
+   */
   import { toast, hideToast } from "$lib/stores/toast.svelte";
 </script>
 

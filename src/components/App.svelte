@@ -1,4 +1,17 @@
 <script lang="ts">
+  /**
+   * Componente raíz (shell) de la aplicación Ioun.
+   *
+   * Orquesta la composición de las regiones principales (barra de título, barra lateral,
+   * visor, inspector, barra flotante, búsqueda, configuración, menús contextuales,
+   * papelera y notificaciones), así como la infraestructura global:
+   * - Arranque e hidratación inicial desde el backend Tauri (ajustes, documentos, categorías).
+   * - Atajos de teclado globales, seguimiento de actividad y auto-ocultado de barras.
+   * - Suscripciones a eventos IPC (base de datos, watcher, sync, archivos externos, drag & drop,
+   *   pantalla completa y cierre de ventana) con protección frente a desmontaje (`disposed`).
+   * - Efectos reactivos de apariencia, offsets CSS de la barra de título, clases de `body`
+   *   y mantenimiento periódico de memoria/pestañas.
+   */
   import { onMount } from "svelte";
   import Titlebar from "./Titlebar/Titlebar.svelte";
   import Sidebar from "./Sidebar/Sidebar.svelte";
@@ -73,6 +86,17 @@
   let lastActivityWrite = 0;
   let toolbarVertical: boolean | null = null;
 
+  /**
+   * Programa el ocultado automático de la barra flotante tras 2400 ms de inactividad.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si `settings.bottomBarMode === "always"`, mantiene la barra visible sin temporizador.
+   * - Al dispararse el timeout, aborta el ocultado si el puntero está sobre la barra o su
+   *   zona cercana, si hay un modal abierto (`settingsOpen`/`searchOpen`), o si el foco está
+   *   en un campo editable (`isTypingTarget`).
+   */
   function scheduleToolbarHide() {
     clearTimeout(toolbarTimer);
     if (settings.bottomBarMode === "always") {
@@ -80,6 +104,7 @@
       return;
     }
     toolbarTimer = window.setTimeout(() => {
+      // Guardia: no ocultar mientras el usuario interactúa con la barra, un modal o un input.
       if (toolbarHover || nearToolbarZone) return;
       if (ui.settingsOpen || ui.searchOpen) return;
       if (isTypingTarget(document.activeElement)) return;
@@ -87,16 +112,28 @@
     }, 2400);
   }
 
+  /**
+   * Muestra inmediatamente la barra flotante y reprograma su auto-ocultado.
+   *
+   * @returns Nada (`void`).
+   */
   function showToolbar() {
     ui.toolbarHidden = false;
     scheduleToolbarHide();
   }
 
   /**
-   * Zona en la que se revela el título oculto. El título es una píldora de
+   * Calcula la zona en la que se revela el título oculto. El título es una píldora de
    * ancho ajustado al contenido, así que la zona es su franja real (no toda la
    * banda superior de la ventana). Se usan `offset*` porque con el título oculto
    * su `transform` lo saca de pantalla y su rect ya no sirve.
+   *
+   * @returns Límites `{ top, bottom, left, right }` en píxeles de ventana, o `null`
+   *   si `#titlebarEl` aún no existe en el DOM.
+   *
+   * Casos contemplados:
+   * - Acota `left` a `>= 0` y `right` a `<= window.innerWidth` tras aplicar `TITLEBAR_HOVER_SLACK`.
+   * - Incluye siempre desde `top: 0` hasta el borde inferior del elemento para facilitar la entrada.
    */
   function titlebarBand(): { top: number; bottom: number; left: number; right: number } | null {
     const titlebar = document.getElementById("titlebarEl");
@@ -109,6 +146,18 @@
     };
   }
 
+  /**
+   * Determina si un evento de puntero cae dentro de la franja sensible de la barra de título.
+   *
+   * @param e Evento de puntero a evaluar.
+   * @param band Franja calculada por `titlebarBand()`.
+   * @param horizontalSlack Holgura horizontal adicional en píxeles (p. ej. histéresis de salida).
+   * @returns `true` si el puntero está dentro de la franja y fuera de `#floatingToolbar`.
+   *
+   * Casos contemplados:
+   * - Excluye explícitamente el rectángulo de `#floatingToolbar`: en modo compacto/vertical
+   *   ambas barras pueden estar próximas y no deben revelarse a la vez por error.
+   */
   function pointerInTitlebarBand(
     e: PointerEvent,
     band: { top: number; bottom: number; left: number; right: number },
@@ -117,6 +166,7 @@
     const toolbar = document.getElementById("floatingToolbar");
     if (toolbar) {
       const toolbarRect = toolbar.getBoundingClientRect();
+      // Prioridad para la barra flotante si sus áreas sensibles se solapan.
       if (
         e.clientX >= toolbarRect.left &&
         e.clientX <= toolbarRect.right &&
@@ -141,6 +191,16 @@
   let pendingPointerEvent: PointerEvent | null = null;
   let pointerFrame = 0;
 
+  /**
+   * Encola el evento `pointermove` más reciente para procesarlo como máximo una vez por fotograma.
+   *
+   * @param e Evento de movimiento del puntero.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si ya hay un `requestAnimationFrame` pendiente, sobrescribe `pendingPointerEvent`
+   *   para evaluar siempre la última posición sin acumular callbacks.
+   */
   function onPointerMove(e: PointerEvent): void {
     pendingPointerEvent = e;
     if (pointerFrame) return;
@@ -152,6 +212,19 @@
     });
   }
 
+  /**
+   * Evalúa la posición del puntero para revelar/ocultar la barra de título y la barra flotante.
+   *
+   * @param e Evento de puntero correspondiente al último fotograma.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Barra de título: usa histéresis (`TITLEBAR_HOVER_HYSTERESIS`) para evitar parpadeo en
+   *   los bordes laterales; limpia `data-titlebar-hover` si el auto-ocultado no aplica.
+   * - Barra flotante: si `bottomBarMode === "always"` o no existe `#floatingToolbar`, retorna pronto.
+   * - Cachea `toolbarVertical` a partir de `getComputedStyle` (se invalida en `resize`).
+   * - En disposición vertical usa una franja lateral de `±40px`; en horizontal, los `90px` inferiores.
+   */
   function applyPointerMove(e: PointerEvent) {
     const fullscreen = document.documentElement.dataset.fullscreen === "true";
     const titlebarAutoHidden =
@@ -176,6 +249,7 @@
     const toolbar = document.getElementById("floatingToolbar");
     if (!toolbar) return;
     const rect = toolbar.getBoundingClientRect();
+    // Evita consultar `getComputedStyle` en cada fotograma mientras no cambie el tamaño de ventana.
     if (toolbarVertical === null) {
       toolbarVertical = getComputedStyle(toolbar).flexDirection === "column";
     }
@@ -201,10 +275,23 @@
     }
   }
 
+  /**
+   * Adapta el listener `pointermove` al registro de actividad con limitación de frecuencia.
+   *
+   * @returns Nada (`void`).
+   */
   function onPointerMoveActivity() {
     onActivityThrottled();
   }
 
+  /**
+   * Invoca `markActivity()` como máximo una vez cada `1000 ms` para evitar escrituras excesivas.
+   *
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Usa `performance.now()` (reloj monotónico) para no depender de cambios en el reloj del sistema.
+   */
   function onActivityThrottled() {
     const now = performance.now();
     if (now - lastActivityWrite < 1000) return;
@@ -212,6 +299,17 @@
     markActivity();
   }
 
+  /**
+   * Desactiva el modo de asomo (`sidebarPeek.active`) cuando el puntero sale de la
+   * franja lateral `.sidebar-edge` hacia fuera de la barra lateral.
+   *
+   * @param e Evento `mouseleave` disparado en `.sidebar-edge`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - Si `e.relatedTarget` pertenece al DOM de `.sidebar`, mantiene el asomo activo para
+   *   que el usuario pueda interactuar con ella sin que se cierre.
+   */
   function onSidebarEdgeLeave(e: MouseEvent): void {
     const sidebar = document.querySelector(".sidebar");
     if (!(e.relatedTarget instanceof Node) || !sidebar?.contains(e.relatedTarget)) {
@@ -220,19 +318,48 @@
   }
 
   // ── Actividad global ──────────────────────────────────────────────
+
+  /**
+   * Registra actividad explícita del usuario (como clic/toque) y revela la barra flotante.
+   *
+   * @returns Nada (`void`).
+   */
   function onActivity() {
     markActivity();
     showToolbar();
   }
 
   // ── Atajos de teclado globales ────────────────────────────────────
+
+  /**
+   * Despacha los atajos de teclado globales de la aplicación.
+   *
+   * @param e Evento `keydown` escuchado en `window`.
+   * @returns Nada (`void`).
+   *
+   * Casos contemplados:
+   * - `Escape`: cierra la capa superior en orden de prioridad (menú contextual → papelera
+   *   → configuración → búsqueda → modo lectura).
+   * - `Cmd/Ctrl+K` o `/` (fuera de inputs): abre la paleta de búsqueda.
+   * - Con `ui.settingsOpen` activo, ignora el resto de atajos para no alterar el visor detrás del modal.
+   * - `ArrowLeft` / `ArrowRight`: cambia una página y alinea al borde superior (omite si está escribiendo o restaurando).
+   * - `ArrowUp` / `ArrowDown`: scroll fino (o paso de pantalla con `Shift`), inhibido durante `viewer.zooming`.
+   * - `PageUp` / `PageDown` / `Home` / `End`: salta por fila de páginas o a extremos del documento.
+   * - `Cmd/Ctrl` + `=`, `+`, `-`, `_`: escala el zoom en factor `1.15` o `1 / 1.15`.
+   * - `Cmd/Ctrl+W`: cierra la pestaña activa.
+   * - `Cmd/Ctrl+I`: alterna el inspector de información.
+   * - `Cmd/Ctrl+B`: alterna la barra lateral.
+   * - `Cmd/Ctrl+Shift+L`: alterna modo lectura (ocultando el inspector al activarlo).
+   * - `Cmd/Ctrl+Shift+T`: restaura la última pestaña cerrada.
+   * - `Cmd/Ctrl+1..9`: activa la pestaña por posición.
+   */
   function onKeyDown(e: KeyboardEvent) {
     onActivityThrottled();
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
     const typing = isTypingTarget(e.target);
 
-    // Escape: cerrar capas
+    // Escape: cerrar capas de mayor a menor precedencia visual.
     if (e.key === "Escape") {
       if (contextMenu.open) { hideContextMenu(); return; }
       if (ui.trashOpen) { ui.trashOpen = false; return; }
@@ -242,7 +369,7 @@
       return;
     }
 
-    // Buscar
+    // Buscar: `Cmd/Ctrl+K` siempre disponible; `/` solo fuera de campos de texto.
     if (mod && key === "k") {
       e.preventDefault();
       ui.searchOpen = true;
@@ -254,6 +381,7 @@
       return;
     }
 
+    // Con la ventana de configuración abierta se bloquean los atajos del visor.
     if (ui.settingsOpen) return;
 
     if (!typing && !mod && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
@@ -363,6 +491,20 @@
     }
   }
 
+  /**
+   * Importa en la biblioteca una lista de rutas externas (arrastre, apertura desde SO o cola pendiente),
+   * abre los documentos añadidos en pestañas y reconcilia el estado local con el backend.
+   *
+   * @param paths Rutas absolutas recibidas desde el sistema operativo o drag & drop.
+   * @returns Promesa resuelta al completar la importación, refresco y notificación.
+   *
+   * Casos contemplados:
+   * - Ignora archivos cuya extensión no esté soportada (`isSupportedDocument`).
+   * - Continúa importando el resto de archivos aunque alguno falle, acumulando errores en `failures`.
+   * - Abre cada documento importado sin forzar cambios intermedios antes de aplicar `enforceLimits()`.
+   * - Solo refresca la biblioteca completa si hubo al menos una apertura o fallo.
+   * - Muestra un toast resumen diferenciado para éxito único/múltiple o error único/múltiple.
+   */
   async function importExternalFiles(paths: string[]): Promise<void> {
     const failures: string[] = [];
     const openedIds: string[] = [];
@@ -376,6 +518,7 @@
         failures.push(`${path}: ${String(error)}`);
       }
     }
+    // Abre primero los ids en memoria y aplica límites una sola vez al final.
     for (const id of openedIds) openDocument(id, false);
     enforceLimits();
     if (openedIds.length > 0 || failures.length > 0) {
@@ -405,7 +548,10 @@
 
 
   // ── Init + listeners ──────────────────────────────────────────────
+  // Montaje global: registra listeners de ventana/IPC, arranca la hidratación inicial
+  // y devuelve la función de limpieza para liberar todos los recursos al desmontar.
   onMount(() => {
+    // Marca de ciclo de vida para desuscribir listeners que se resuelvan tras desmontar.
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenFullscreen: (() => void) | undefined;
@@ -420,6 +566,7 @@
     let libraryRefreshing = false;
     let libraryDirty = false;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
+    /** Reaplica la apariencia cuando cambia el tema del SO y el modo está en `"system"`. */
     const onSystemThemeChange = () => {
       if (settings.themeMode === "system") applyAppearance();
     };
@@ -428,6 +575,13 @@
     /**
      * Una sola cola de refresco para `library-changed` y para el final del sync:
      * el watcher emite en ráfaga y varios `done` seguidos refrescarían de más.
+     *
+     * @param delay Retardo de agrupación en milisegundos (por defecto `settings.libraryRefreshDelayMs`).
+     * @returns Nada (`void`).
+     *
+     * Casos contemplados:
+     * - Si hay un refresco en vuelo (`libraryRefreshing`), marca `libraryDirty = true` para
+     *   encadenar una única actualización adicional al terminar.
      */
     function scheduleLibraryRefresh(delay = settings.libraryRefreshDelayMs): void {
       clearTimeout(libraryChangedTimer);
@@ -438,6 +592,16 @@
       libraryChangedTimer = window.setTimeout(runLibraryRefresh, delay);
     }
 
+    /**
+     * Ejecuta la recarga completa de documentos y estructura de biblioteca evitando solapamientos.
+     *
+     * @returns Promesa resuelta al terminar la recarga actual.
+     *
+     * Casos contemplados:
+     * - Guardia de reentrancia si `libraryRefreshing` ya es `true`.
+     * - En `finally`, libera el bloqueo y reprograma otro refresco si llegaron eventos durante la ejecución.
+     * - Captura y registra errores IPC sin interrumpir el ciclo de vida del componente.
+     */
     async function runLibraryRefresh(): Promise<void> {
       if (libraryRefreshing) return;
       libraryRefreshing = true;
@@ -456,15 +620,18 @@
       }
     }
     const uninstallCopyNormalization = installPdfCopyNormalization();
+    /** Envuelve `onActivity` para pasarlo como listener pasivo de `pointerdown`. */
     const onActivityWrap = () => onActivity();
     window.addEventListener("pointerdown", onActivityWrap, { passive: true });
     window.addEventListener("pointermove", onPointerMoveActivity, { passive: true });
     window.addEventListener("pointermove", onPointerMove, { passive: true });
+    /** Invalida el caché de orientación de la barra flotante ante redimensionados de ventana. */
     const invalidateToolbarLayout = () => { toolbarVertical = null; };
     window.addEventListener("resize", invalidateToolbarLayout);
     window.addEventListener("keydown", onKeyDown);
     scheduleToolbarHide();
 
+    // Listeners de fallos tempranos de infraestructura (DB y watcher).
     void onDbInitFailed((message) => {
       errorMessage = `No se pudo iniciar la base de datos: ${message}. La aplicación funcionará en modo limitado hasta reiniciar.`;
     })
@@ -512,6 +679,7 @@
       console.warn("[ioun] No se pudo interceptar el cierre de la ventana", error);
     }
 
+    // Seguimiento de pantalla completa reflejado en `html[data-fullscreen]`.
     void onFullscreenChange((fullscreen) => {
       document.documentElement.dataset.fullscreen = String(fullscreen);
     })
@@ -522,6 +690,7 @@
       .catch((error: unknown) => {
         console.warn("[window] No se pudo seguir el estado de pantalla completa", error);
       });
+    // Eventos de sincronización de carpetas y consulta del estado inicial de pausa.
     void onSyncProgress((progress) => {
       applySyncProgress(progress);
       if (progress.phase === "done") scheduleLibraryRefresh();
@@ -552,6 +721,7 @@
         console.warn("[ioun] No se pudo consultar el estado pausado del sync", error);
       });
 
+    // Listener agrupado de cambios detectados por el watcher de archivos.
     void onLibraryChanged(() => {
       // El watcher puede emitir en ráfaga: agrupamos y evitamos solaparnos.
       scheduleLibraryRefresh();
@@ -564,6 +734,7 @@
         console.warn("[library] No se pudo escuchar la sincronización", error);
       });
 
+    // Arranque asíncrono: hidrata ajustes, carga biblioteca y conecta apertura externa / drag & drop.
     void (async () => {
       try {
         await hydrateSettings();
@@ -571,12 +742,14 @@
           listDocuments(),
           listCategories(),
         ]);
+        // Evita mutar stores o registrar listeners si el componente se desmontó durante la carga.
         if (disposed) return;
 
         reconcileDocuments(storedDocuments);
         setCategories(categories);
         await reloadLibrary();
 
+        // Bloque aislado para que un fallo al escuchar archivos externos no bloquee el drag & drop.
         try {
           const externalListener = await onExternalFileOpen((path) => {
             void importExternalFiles([path]);
@@ -584,6 +757,7 @@
           if (disposed) externalListener();
           else unlistenExternal = externalListener;
 
+          // Procesa los archivos que llegaron desde el SO antes de que el frontend estuviera listo.
           const pendingExternal = await drainPendingExternalFiles();
           if (pendingExternal.length > 0) {
             await importExternalFiles(pendingExternal);
@@ -604,6 +778,7 @@
       }
     })();
 
+    // Función de limpieza al desmontar el shell principal.
     return () => {
       disposed = true;
       window.removeEventListener("pointerdown", onActivityWrap);
@@ -628,6 +803,7 @@
     };
   });
 
+  // Efecto reactivo: reaplica variables CSS y tema cuando cambian las preferencias visuales.
   $effect(() => {
     void settings.themeMode;
     void settings.surfaceStyle;
@@ -640,12 +816,15 @@
     applyAppearance();
   });
 
+  // Efecto reactivo: mantiene sincronizadas `--titlebar-reserve` (para paneles laterales)
+  // y `--titlebar-offset` (para el área estable del documento) según tamaño y visibilidad del título.
   $effect(() => {
     void settings.titlebarVisibility;
     void ui.reading;
     const titlebar = document.getElementById("titlebarEl");
     if (!titlebar) return;
 
+    /** Recalcula las variables CSS de reserva y desplazamiento vertical de la barra de título. */
     const updateOffset = () => {
       const fullscreen = document.documentElement.dataset.fullscreen === "true";
       const gap =
@@ -685,7 +864,7 @@
     };
   });
 
-  // Aplicar clases al body según el estado UI
+  // Efecto reactivo: sincroniza en `document.body` las clases de estado consumidas por CSS global.
   $effect(() => {
     document.body.classList.toggle("no-sidebar", !ui.showSidebar);
     document.body.classList.toggle("sidebar-peek", sidebarPeek.active);
@@ -696,11 +875,12 @@
     document.body.classList.toggle("search-open", ui.searchOpen);
   });
 
+  // Efecto reactivo: desactiva el asomo temporal al fijar la barra lateral o entrar en modo lectura.
   $effect(() => {
     if (ui.showSidebar || ui.reading) sidebarPeek.active = false;
   });
 
-  // Auto-hide de la toolbar ante cambios de settings
+  // Efecto reactivo: actualiza el auto-ocultado de la barra flotante al cambiar `bottomBarMode`.
   $effect(() => {
     void settings.bottomBarMode;
     if (settings.bottomBarMode === "always") {
@@ -711,7 +891,7 @@
     }
   });
 
-  // Housekeeping: expulsar tabs excedentes cuando cambian límites
+  // Efecto reactivo (housekeeping): expulsa pestañas excedentes cuando cambian límites de memoria o cantidad.
   $effect(() => {
     void settings.maxActiveFiles;
     void settings.maxLoadedTabs;
@@ -727,6 +907,7 @@
   // la declaración de `body`), y cuyo valor además contradiría al CSS en el estado
   // de «asomo» de la barra (que se superpone al contenido sin desplazarlo).
 
+  // Efecto reactivo (mantenimiento periódico): hiberna pestañas inactivas y aplica el límite de RAM cada 15 s.
   $effect(() => {
     void settings.inactiveTimeoutSec;
     void settings.ramLimitMB;

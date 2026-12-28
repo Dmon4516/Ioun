@@ -1,16 +1,37 @@
 <script lang="ts">
+  /**
+   * Indicador flotante del número de página actual.
+   *
+   * Responde al modo configurado en `settings.pageIndicatorMode` (`never`,
+   * `always` o transitorio al cambiar de página dentro del mismo documento) y
+   * respeta el formato `settings.pageIndicatorFormat` (solo número o etiqueta
+   * `"Página N"`). Se anuncia de forma accesible mediante `aria-live="polite"`.
+   */
   import { getActiveTab } from "$lib/stores/tabs.svelte";
   import { documents } from "$lib/stores/documents.svelte";
   import { settings } from "$lib/stores/settings.svelte";
 
+  /** Controla la visibilidad actual de la píldora flotante. */
   let visible = $state(false);
+  /** Identificador del temporizador de ocultación automática en modo transitorio. */
   let indicatorTimer = 0;
+  /** Último documento observado para distinguir un cambio de página de un cambio de pestaña. */
   let lastDocId = "";
+  /** Último número de página observado para detectar transiciones reales. */
   let lastPage = 0;
 
+  /** Pestaña activa actual. */
   const activeTab = $derived(getActiveTab());
+  /** Documento asociado a la pestaña activa, o `null` si no existe. */
   const doc = $derived(activeTab ? documents.items.get(activeTab.docId) ?? null : null);
 
+  // Efecto reactivo que actualiza la visibilidad del indicador según el modo
+  // configurado y si hubo cambio de página dentro del mismo documento.
+  // Casos contemplados:
+  // - Sin documento activo o modo "never": oculta inmediatamente y cancela temporizadores.
+  // - Modo "always": permanece visible mientras haya un documento activo.
+  // - Modo transitorio: solo se muestra cuando `docId === lastDocId` y `page !== lastPage`
+  //   (evita parpadear al abrir o cambiar de pestaña) y se oculta tras 1100 ms.
   $effect(() => {
     const docId = activeTab?.docId ?? "";
     const page = activeTab?.page ?? 0;
@@ -19,6 +40,7 @@
     lastDocId = docId;
     lastPage = page;
 
+    // Cancela cualquier ocultación pendiente antes de aplicar el nuevo estado.
     clearTimeout(indicatorTimer);
     indicatorTimer = 0;
     if (!docId || mode === "never") {
@@ -37,6 +59,7 @@
 
   });
 
+  // Limpia el temporizador pendiente si el componente se desmonta antes de vencer.
   $effect(() => () => clearTimeout(indicatorTimer));
 </script>
 
